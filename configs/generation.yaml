@@ -1,0 +1,10 @@
+batch_size: 4
+max_input_tokens: 3072
+max_new_tokens: 512
+do_sample: false
+temperature: 0.7
+top_p: 0.95
+top_k: 50
+repetition_penalty: 1.0
+system_prompt: null
+deterministic: true

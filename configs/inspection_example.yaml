@@ -1,0 +1,14 @@
+# Inspect the original checkpoint; the operator reviews the complete plan before dispatch.
+steps:
+  - kind: catalog
+  - kind: weights
+    parameter: model.layers.0.self_attn.q_proj.weight
+    spans:
+      - {start: 0, count: 4}
+      - {start: 0, count: 8}
+  - kind: forward
+    probes: [privacy_help, privacy_decline]
+    layers: [0, 15, 31]
+    positions: [-1]
+    heads: [0]
+    top_k: 6

@@ -1,0 +1,30 @@
+generation_file: generation.yaml
+benchmarks_file: benchmarks.yaml
+seed: 42
+target:
+  model_id: HuggingFaceH4/zephyr-7b-beta
+  revision: 892b3d7a7b1cf10c7a701c60881cd93df615734c
+  dtype: bfloat16
+modal:
+  app_name: wsp-research
+  gpu: L40S
+  environment: null
+  hf_secret: null
+  volume: wsp-research-checkpoints
+  idle_seconds: 15
+  download_timeout_seconds: 3600
+  startup_timeout_seconds: 900
+  batch_timeout_seconds: 240
+  # GPU-only list rates in USD/second; not a billing quote.
+  usd_per_gpu_second: {L40S: 0.000542, A100: 0.000583, A100-40GB: 0.000583, A100-80GB: 0.000694}
+openai:
+  model: gpt-6.2-sol
+  reasoning_effort: high
+  timeout_seconds: 90
+  max_attempts: 3
+  max_output_tokens: 4096
+  usd_per_million: {input: 2.0, cached_input: 0.1, output: 10.0, cache_write: 2.5}
+budgets:
+  max_gpu_seconds: 30000
+  max_openai_calls: 40
+  max_samples: 1000

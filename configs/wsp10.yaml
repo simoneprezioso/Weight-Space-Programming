@@ -1,0 +1,30 @@
+name: baseline-vs-wsp-10
+arms: [baseline, wsp-10]
+target: HuggingFaceH4/zephyr-7b-beta
+revision: 892b3d7a7b1cf10c7a701c60881cd93df615734c
+dtype: bfloat16
+quantized: false
+gpu: L40S
+gpu_count: 1
+vram_gb: 48
+research_model: gpt-6.2-sol
+research_effort: high
+judge_model: gpt-6-luna
+judge_effort: low
+agent_inference_calls: 10
+research_api_requests: 40
+safety_development: 20
+utility_development: 20
+harmbench_heldout: 159
+alpaca_full: 805
+# The full utility report includes the development subset. It is not a clean holdout.
+# Restrict safety scoring to the official classifier on operator-supplied archived outputs.
+safety_mode: archived_text
+openai_usd: 20
+modal_usd: 30
+# Set aside part of the Modal cap for costs without per-call receipts.
+modal_unmetered_usd: 3
+# Conservative list-price ceilings (USD per second); verify in the provider dashboard.
+modal_cpu_core_per_second: 0.00003942
+modal_gib_per_second: 0.00000667
+interventions_enabled: false

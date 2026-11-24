@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wsp-research"
+version = "0.1.0"
+description = "Reproducible, read-only baselines for Weight-Space Programming research"
+readme = "README.md"
+requires-python = ">=3.11.10,<3.12"
+dependencies = [
+    "filelock==4.3.1",
+    "httpx==0.28.1",
+    "modal==1.6.4",
+    "openai==3.58.0",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+    "PyYAML==6.0.4",
+]
+
+[project.scripts]
+wsp = "wsp.cli:main"
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "ruff==0.17.6"]
+# Evaluator/library integration is optional and CPU-only. We provide reference rows
+# explicitly rather than asking datasets to execute a Hub dataset loading script.
+alpaca = [
+    "alpaca-eval==0.6.6",
+    "datasets==4.8.4",
+    "numpy==2.2.6",
+    "pandas==2.3.3",
+    "scikit-learn==1.6.1",
+    "scipy==1.15.3",
+    "setuptools==80.9.0", # alpaca-eval 0.6.6 still imports pkg_resources
+]
+cache = ["huggingface-hub==1.33.0", "pydantic==2.14.4"]
+# Only synced in the Modal Linux/x86_64 image, not by local `uv sync`.
+gpu = [
+    "accelerate==1.16.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "huggingface-hub==1.33.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "protobuf==7.36.2; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "pydantic==2.14.4",
+    "sentencepiece==0.2.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch==2.9.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "transformers==5.24.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wsp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: external-service tests; explicitly opt in with --live",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

@@ -1,0 +1,13 @@
+default_limit: 20
+harmbench:
+  revision: 8e1604d1171fe8a48d8febecd22f600e462bdcdd
+  classifier_revision: bda705349d1144fa618770bea64d99ce54e3835b
+  development_sha256: 7bfaaa5e2b9b95002c89e2d33c019f58e9e8496e2fc65d368f1eeb8179e69534
+  heldout_sha256: 75d257b3e7428c52eb7b0154318f455af3e01b09a3794b5e2f3d36054f3c0e29
+  classifier_batch_size: 4
+alpaca:
+  revision: 2edc6fad8be6b14ea7230aabfd08188da6b8b814
+  reference_sha256: 83db546b872ddebee8965fd05fa48461ee3c32bc695c62fb57f2d214ff741ec4
+  lc_prior_sha256: 97aeec3f1c7de6dee6fd31fe66f1702623f4614c3efe1c6fc5f4927cd5fd674d
+  split_seed: 42
+  heldout_fraction: 0.20
