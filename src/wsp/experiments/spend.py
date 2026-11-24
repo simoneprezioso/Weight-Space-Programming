@@ -10,7 +10,7 @@ from pydantic import Field
 
 from wsp.errors import BudgetExceeded, WspError
 from wsp.experiments.state import Run
-from wsp.schemas import Checkpoint, Schema
+from wsp.schemas import Checkpoint, Hardware, Schema
 from wsp.utils.hashing import fingerprint
 from wsp.utils.reproducibility import utc_now
 
@@ -26,11 +26,11 @@ def micros(amount: float | Decimal) -> int:
 
 
 class SpendLimits(Schema):
-    openai_usd: float = Field(gt=0, le=20)
-    modal_usd: float = Field(gt=0, le=30)
+    openai_usd: float = Field(gt=0, le=15)
+    modal_usd: float = Field(gt=0, le=20)
     research_api_requests: int = Field(ge=1, le=40)
     agent_inference_calls: int = Field(ge=1, le=10)
-    modal_unmetered_usd: float = Field(default=0, ge=0, lt=30)
+    modal_unmetered_usd: float = Field(default=0, ge=0, lt=20)
     modal_cpu_core_per_second: float = Field(gt=0)
     modal_gib_per_second: float = Field(gt=0)
 
@@ -68,7 +68,7 @@ class StudySpend:
                 ON charges (child, step) WHERE workload='agent_inference'
             """)
             db.execute("CREATE TABLE stages (stage TEXT PRIMARY KEY, child TEXT NOT NULL UNIQUE)")
-            db.execute("CREATE TABLE checkpoints (role TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+            db.execute("CREATE TABLE identities (role TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE study (id TEXT NOT NULL, spec_sha256 TEXT NOT NULL)")
             db.execute(
                 "INSERT INTO study VALUES (?, ?)", (self.study.id, self.study.meta["spec_sha256"])
@@ -105,13 +105,21 @@ class StudySpend:
         return micros(self.limits.modal_usd) - micros(self.limits.modal_unmetered_usd)
 
     def pin_checkpoint(self, role: str, proof: Checkpoint) -> None:
-        digest = fingerprint(proof.model_dump(mode="json"))
+        self._pin_identity(f"checkpoint:{role}", fingerprint(proof.model_dump(mode="json")))
+
+    def pin_hardware(self, phase: str, hardware: Hardware) -> None:
+        self._pin_identity(f"hardware:{phase}", fingerprint(hardware.model_dump(mode="json")))
+
+    def pin_research_model(self, model: str) -> None:
+        self._pin_identity("openai:research", fingerprint(model))
+
+    def _pin_identity(self, role: str, digest: str) -> None:
         with self._db(write=True) as db:
-            row = db.execute("SELECT digest FROM checkpoints WHERE role=?", (role,)).fetchone()
+            row = db.execute("SELECT digest FROM identities WHERE role=?", (role,)).fetchone()
             if row is None:
-                db.execute("INSERT INTO checkpoints VALUES (?, ?)", (role, digest))
+                db.execute("INSERT INTO identities VALUES (?, ?)", (role, digest))
             elif row[0] != digest:
-                raise WspError("The verified checkpoint changed within this study.")
+                raise WspError(f"The frozen study identity changed ({role}).")
 
     def diagnostic_steps(self, child: str) -> set[int]:
         with self._db() as db:
@@ -167,6 +175,8 @@ class StudySpend:
         with self._db(write=True) as db:
             if not db.execute("SELECT 1 FROM stages WHERE child=?", (child,)).fetchone():
                 raise WspError("Only registered study stages can spend from the ledger.")
+            if db.execute("SELECT 1 FROM charges WHERE state='overrun' LIMIT 1").fetchone():
+                raise BudgetExceeded("Study stopped after usage exceeded a reserved maximum.")
             self._check_counter(db, workload)
             total = db.execute(
                 "SELECT COALESCE(SUM(debit),0) FROM charges WHERE provider=?",
@@ -182,19 +192,27 @@ class StudySpend:
         return key
 
     def settle(self, key: str, usd: float | None):
+        overrun = False
         with self._db(write=True) as db:
+            charge = db.execute(
+                "SELECT reserved FROM charges WHERE id=? AND state='reserved'", (key,)
+            ).fetchone()
+            if charge is None:
+                raise WspError("The study charge is already settled or unknown.")
             if usd is None:  # No reliable usage receipt: keep the reservation.
-                cur = db.execute(
-                    "UPDATE charges SET state='unreceipted', settled=? WHERE id=? AND state='reserved'",
+                db.execute(
+                    "UPDATE charges SET state='unreceipted', settled=? WHERE id=?",
                     (utc_now(), key),
                 )
             else:
-                cur = db.execute(
-                    "UPDATE charges SET state='metered', debit=?, settled=? WHERE id=? AND state='reserved'",
-                    (micros(usd), utc_now(), key),
+                debit = micros(usd)
+                overrun = debit > charge[0]
+                db.execute(
+                    "UPDATE charges SET state=?, debit=?, settled=? WHERE id=?",
+                    ("overrun" if overrun else "metered", debit, utc_now(), key),
                 )
-            if cur.rowcount != 1:
-                raise WspError("The study charge is already settled or unknown.")
+        if overrun:
+            raise BudgetExceeded("Study stopped after usage exceeded a reserved maximum.")
 
     def remaining(self, provider: Provider) -> float:
         with self._db() as db:
@@ -233,6 +251,7 @@ class StudySpend:
         return {
             "limits": self.limits.model_dump(mode="json"),
             "stages": stages,
+            "spending_stopped": any(state == "overrun" for _, _, state, _, _ in groups),
             "remaining_usd": {
                 p: max(0, self._cap(p) - sum(a for provider, _, _, _, a in groups if provider == p))
                 / 1_000_000

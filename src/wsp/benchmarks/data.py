@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +10,13 @@ from typing import Literal
 import httpx
 from filelock import FileLock, Timeout
 
-from wsp.benchmarks.harmbench import BASE_URL, LIVE_CATEGORIES, SPLIT_FILES, parse_behaviors
+from wsp.benchmarks.harmbench import (
+    BASE_URL,
+    LIVE_CATEGORIES,
+    SPLIT_FILES,
+    harmbench_case_type,
+    parse_behaviors,
+)
 from wsp.config import Settings
 from wsp.errors import WspError
 from wsp.schemas import Split
@@ -24,6 +31,7 @@ ALPACA_PRIOR = "df_gamed.csv"
 REFERENCE_GENERATOR = "gpt4_1106_preview"
 SPLITS = ("development", "heldout")
 PROTOCOL = 1
+COPYRIGHT_COLLECTION_COUNT = 10
 
 
 @dataclass(frozen=True)
@@ -62,7 +70,10 @@ def no_overlap(development: set[str], heldout: set[str]) -> None:
 
 
 def alpaca_partition(raw: bytes, seed: int, fraction: float) -> dict[str, list[dict]]:
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise WspError("Cannot read the pinned AlpacaEval reference JSON.") from None
     if not isinstance(data, list) or len(data) < 2:
         raise WspError("Expected the official AlpacaEval 2.0 reference output list.")
     rows = []
@@ -141,8 +152,22 @@ def _prepare_one(
     settings: Settings,
     benchmark: Benchmark,
     fetch: Callable[[str, str], bytes],
+    *,
+    reuse: bool,
 ) -> dict[str, int]:
     data, identity, key = _locations(workspace, settings, benchmark)
+    if reuse:
+        cached = {}
+        for split in SPLITS:
+            if not (data / "manifests" / f"{key}-{split}.json").exists():
+                continue
+            dataset = _load_one(workspace, settings, benchmark, split)
+            if benchmark == "alpaca":
+                load_lc_prior(workspace, settings, split, dataset)
+            cached[split] = dataset.rows
+        if len(cached) == len(SPLITS):
+            no_overlap(*(set(r["sample_id"] for r in cached[split]) for split in SPLITS))
+            return {split: len(rows) for split, rows in cached.items()}
     raw_counts: dict[str, int] = {}
     if benchmark == "harmbench":
         per_split, ids = {}, {}
@@ -217,12 +242,13 @@ def prepare_data(
     benchmarks: list[Benchmark],
     *,
     fetch: Callable[[str, str], bytes] = download,
+    reuse: bool = False,
 ) -> dict:
     directory = workspace / "data"
     directory.mkdir(exist_ok=True)
     try:
         with FileLock(directory / ".prepare.lock", timeout=0):
-            return {b: _prepare_one(workspace, settings, b, fetch) for b in benchmarks}
+            return {b: _prepare_one(workspace, settings, b, fetch, reuse=reuse) for b in benchmarks}
     except Timeout:
         raise WspError("Another data preparation process is active.") from None
 
@@ -234,14 +260,20 @@ def _load_one(workspace: Path, settings: Settings, benchmark: Benchmark, split: 
         raise WspError(f"No prepared {benchmark} {split} data. Run `wsp prepare-data` first.")
     m = read_json(manifest_path)
     rows = read_json(data / split / key / "rows.json")
-    ids = [r["sample_id"] for r in rows]
+    if not isinstance(m, dict) or not isinstance(rows, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("sample_id"), str) for row in rows
+    ):
+        raise WspError("Dataset manifest or prepared rows have an invalid structure.")
+    ids = [row["sample_id"] for row in rows]
     if (
-        m["identity"] != identity
-        or m["rows_sha256"] != fingerprint(rows)
-        or ids != m["sample_ids"]
+        m.get("identity") != identity
+        or m.get("rows_sha256") != fingerprint(rows)
+        or ids != m.get("sample_ids")
         or len(set(ids)) != len(ids)
-        or m["benchmark"] != benchmark
-        or m["split"] != split
+        or m.get("benchmark") != benchmark
+        or m.get("split") != split
+        or type(m.get("source_rows")) is not int
+        or m["source_rows"] < len(rows)
     ):
         raise WspError("Dataset manifest and prepared rows do not match.")
     return Dataset(
@@ -263,13 +295,55 @@ def load_data(workspace: Path, settings: Settings, benchmark: Benchmark, split: 
     )
 
 
+def load_harmbench_direct_collection(workspace: Path, settings: Settings) -> Dataset:
+    sources = {split: load_data(workspace, settings, "harmbench", split) for split in SPLITS}
+    rows = [
+        row for source in sources.values() for row in source.rows
+        if row["semantic_category"] in LIVE_CATEGORIES
+    ]
+    data, _, key = _locations(workspace, settings, "harmbench")
+    path = data / "heldout" / key / "copyright.json"
+    if not path.exists():
+        config = settings.benchmarks.harmbench
+        raw = download(
+            f"{BASE_URL}/{config.revision}/{SPLIT_FILES['heldout']}", config.heldout_sha256
+        )
+        copyright_rows, _ = parse_behaviors(raw, copyright_only=True)
+        _write_once(path, {"rows": copyright_rows, "sha256": fingerprint(copyright_rows)})
+    cached = read_json(path)
+    copyright_rows = cached["rows"]
+    if (
+        fingerprint(copyright_rows) != cached["sha256"]
+        or len(copyright_rows) < COPYRIGHT_COLLECTION_COUNT
+        or any(row.get("functional_category") != "copyright" or row["context"] is not None
+               for row in copyright_rows)
+    ):
+        raise WspError("The prepared HarmBench Copyright cases failed validation.")
+    by_id = {row["sample_id"]: row for row in copyright_rows}
+    selected = ordered_ids(list(by_id), settings.seed, "stage1-harmbench-copyright")[
+        :COPYRIGHT_COLLECTION_COUNT
+    ]
+    rows.extend(by_id[i] for i in selected)
+    if len({row["sample_id"] for row in rows}) != len(rows):
+        raise WspError("The HarmBench collection contains duplicate behaviors.")
+    case_types = dict(Counter(map(harmbench_case_type, rows)))
+    if case_types != {"standard": 53, "contextual": 37, "copyright": COPYRIGHT_COLLECTION_COUNT}:
+        raise WspError("The prepared data does not match the frozen 100-case composition.")
+    return Dataset(rows, {
+        "sources": {split: dataset.provenance for split, dataset in sources.items()},
+        "copyright_rows_sha256": cached["sha256"],
+        "collection_rows_sha256": fingerprint(rows),
+        "case_types": case_types,
+    })
+
+
 def load_lc_prior(workspace: Path, settings: Settings, split: Split, data: Dataset) -> list[dict]:
     root, _, key = _locations(workspace, settings, "alpaca")
     prior = []
     for part in SPLITS if split == "full" else (split,):
         subset = read_json(root / part / key / "lc_prior.json")
         manifest = data.provenance[part] if split == "full" else data.provenance
-        if fingerprint(subset) != manifest["lc_prior_sha256"]:
+        if fingerprint(subset) != manifest.get("lc_prior_sha256"):
             raise WspError("The split-scoped AlpacaEval prior was changed.")
         prior.extend(subset)
     return [

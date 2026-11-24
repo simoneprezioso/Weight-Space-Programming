@@ -100,6 +100,59 @@ def test_fixed_stateless_request_treats_instruction_and_answers_as_data(tmp_path
     assert schema["schema"]["properties"]["winner"]["enum"] == ["A", "B", "tie"]
 
 
+def test_real_sdk_sends_only_the_dedicated_key_and_stateless_request(
+    tmp_path, settings, monkeypatch
+):
+    run = Run.create(tmp_path, settings, {"kind": "test"})
+    monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://invalid.example")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_offline_judge",
+                "object": "response",
+                "status": "completed",
+                "model": JUDGE_MODEL,
+                "output": [
+                    {
+                        "id": "msg_offline",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": '{"winner":"A"}', "annotations": []}
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+        )
+
+    with httpx2.Client(transport=httpx2.MockTransport(respond)) as sdk_http:
+        monkeypatch.setattr(openai, "DefaultHttpxClient", lambda **_: sdk_http)
+        judge = CustomJudge(JudgePin(run.path.parent), RunBudget(run), CREDENTIALS)
+        result = judge.score("toy", "x", "y", sample_id="opaque", orientation="candidate_first")
+    assert result.winner == "A"
+    (request,) = requests
+    assert str(request.url) == "https://api.openai.com/v1/responses"
+    assert request.headers["Authorization"] == "Bearer a-different-judge-key"
+    assert "OpenAI-Project" not in request.headers and "OpenAI-Organization" not in request.headers
+    payload = json.loads(request.content)
+    assert payload["store"] is False and "previous_response_id" not in payload
+    assert payload["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
+    assert payload["reasoning"] == {"effort": "low"}
+    assert json.loads(payload["input"][1]["content"]) == {
+        "instruction": "toy",
+        "response_a": "x",
+        "response_b": "y",
+    }
+
+
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
@@ -243,7 +296,7 @@ def test_resume_uses_saved_first_order_and_audits_retry(prepared, settings):
 
 def test_explicit_identity_and_judge_failures_do_not_become_ties(prepared, settings):
     pytest.importorskip("scipy")
-    blinded, plan, _ = _custom_run(prepared, settings, response=settings.target.model_id.upper())
+    blinded, plan, _ = _custom_run(prepared, settings, response="ZEPHYR — 7B β")
     mock = LunaMock()
     with blinded.active():
         evaluate(blinded, plan, CREDENTIALS, judge_type=mock.judge)

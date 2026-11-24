@@ -32,7 +32,6 @@ def settings(tmp_path, monkeypatch):
         "ALPACA_EVAL_OPENAI_API_KEY",
         "OPENAI_MODEL",
         "OPENAI_REASONING_EFFORT",
-        "HF_TOKEN",
         "MODAL_APP_NAME",
         "MODAL_GPU",
         "MODAL_ENVIRONMENT",

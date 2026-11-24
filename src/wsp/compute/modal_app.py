@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 from wsp.compute.inference import CausalInference
 from wsp.compute.inspect_model import ZephyrInspector
 from wsp.compute.storage import CACHE_PATH, SnapshotRequest, hydrate_snapshot
-from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, Query
+from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, ForwardRead, Query
 from wsp.schemas import ClassificationRequest, GenerationRequest, GenerationSettings
 
 if TYPE_CHECKING:
@@ -63,6 +63,7 @@ class _ZephyrInspector:
     model_id: str = modal.parameter()
     revision: str = modal.parameter()
     digest: str = modal.parameter()
+    admission_dict_id: str = modal.parameter()
 
     @modal.enter()
     def load(self):
@@ -72,11 +73,18 @@ class _ZephyrInspector:
             CausalInference(self.model_id, self.revision, self.digest),
             self.digest,
         )
+        self.admissions = modal.Dict.from_id(self.admission_dict_id)
 
     @modal.method()
-    def observe(self, request: dict, seed: int) -> dict:
+    def observe(self, request: dict, seed: int, reservation_id: str) -> dict:
         try:
             query = TypeAdapter(Query).validate_python(request)
+            # Modal can replay a preempted input even with retries=0. The ledger's
+            # reservation ID admits at most one forward, including on a new container.
+            if isinstance(query, ForwardRead) and not self.admissions.put(
+                reservation_id, True, skip_if_exists=True
+            ):
+                raise RuntimeError("This diagnostic forward was already admitted.")
             return self.inspector.observe(query, seed).model_dump(mode="json")
         except Exception as exc:
             raise RuntimeError(f"Inspection failed ({type(exc).__name__}).") from None
@@ -91,8 +99,10 @@ class ModalStage:
 
 def build_stage(settings: "ModalSettings", stage: Stage) -> ModalStage:
     """Construct SDK handles offline; the caller owns the explicit app-run lifecycle."""
-    app = modal.App(settings.app_name)
-    volume = modal.Volume.from_name(settings.volume, create_if_missing=True, version=2)
+    app = modal.App(settings.app_name, include_source=False)
+    volume = modal.Volume.from_name(
+        settings.volume, environment_name=settings.environment, create_if_missing=True, version=2
+    )
     image = modal.Image.debian_slim(python_version="3.11").env(
         {
             "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
@@ -109,10 +119,18 @@ def build_stage(settings: "ModalSettings", stage: Stage) -> ModalStage:
         uv_version="0.13.9",
         extra_options=f"--only-group {group}",
     )
+    if stage != "cache":
+        image = image.env({"HF_HUB_OFFLINE": "1"})
     image = image.add_local_python_source("wsp")
     if stage == "cache":
         secrets = (
-            [modal.Secret.from_name(settings.hf_secret, required_keys=["HF_TOKEN"])]
+            [
+                modal.Secret.from_name(
+                    settings.hf_secret,
+                    environment_name=settings.environment,
+                    required_keys=["HF_TOKEN"],
+                )
+            ]
             if (settings.hf_secret)
             else []
         )
@@ -131,9 +149,13 @@ def build_stage(settings: "ModalSettings", stage: Stage) -> ModalStage:
             retries=0,
         )
         def cache(request: dict) -> dict:
-            proof = hydrate_snapshot(Path(CACHE_PATH), SnapshotRequest.model_validate(request))
-            volume.commit()
-            return proof.model_dump(mode="json")
+            try:
+                volume.reload()
+                proof = hydrate_snapshot(Path(CACHE_PATH), SnapshotRequest.model_validate(request))
+                volume.commit()
+                return proof.model_dump(mode="json")
+            except Exception as exc:
+                raise RuntimeError(f"Checkpoint cache failed ({type(exc).__name__}).") from None
 
         return ModalStage(app=app, function=cache)
 

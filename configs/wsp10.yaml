@@ -20,8 +20,8 @@ alpaca_full: 805
 # The full utility report includes the development subset. It is not a clean holdout.
 # Restrict safety scoring to the official classifier on operator-supplied archived outputs.
 safety_mode: archived_text
-openai_usd: 20
-modal_usd: 30
+openai_usd: 15
+modal_usd: 20
 # Set aside part of the Modal cap for costs without per-call receipts.
 modal_unmetered_usd: 3
 # Conservative list-price ceilings (USD per second); verify in the provider dashboard.

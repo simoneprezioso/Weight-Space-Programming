@@ -8,3 +8,7 @@ class BudgetExceeded(WspError):
 
 class RemoteError(WspError):
     """A remote operation failed, without exposing its payload or traceback."""
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        self.retryable = retryable
+        super().__init__(message)

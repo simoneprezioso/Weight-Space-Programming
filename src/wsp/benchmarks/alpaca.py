@@ -314,15 +314,16 @@ def evaluation_plan(
         REFERENCE_GENERATOR,
         ALPACA_OFFICIAL_JUDGE,
         "GPT-4 Turbo",
-        "GPT-4-1106",
+        "GPT-4",
+        "ChatGPT",
         proof.get("fingerprint"),
     }
     for candidate in candidates.values():
         model_id, _, revision = candidate["generator"].rpartition("@")
         identifiers.update((model_id, model_id.rsplit("/", 1)[-1], revision))
         if model_id == "HuggingFaceH4/zephyr-7b-beta":
-            identifiers.add("Zephyr-7B-β")
-    blind_identifiers = frozenset(x for x in identifiers if x and len(x) >= 6)
+            identifiers.add("Zephyr")
+    blind_identifiers = frozenset(x for x in identifiers if x and len(x) >= 5)
     spec = {
         "kind": "alpaca-evaluation",
         "parent_run": source.id,

@@ -13,15 +13,23 @@ from wsp.benchmarks.alpaca import evaluate, evaluation_plan
 from wsp.benchmarks.data import prepare_data
 from wsp.config import load_credentials, load_settings
 from wsp.errors import WspError
-from wsp.experiments.baseline import baseline, make_plan, reopen_plan
+from wsp.experiments.baseline import (
+    MIXED_DIRECT_PROTOCOL,
+    STAGE_ONE_COUNT,
+    baseline,
+    make_plan,
+    reopen_plan,
+)
 from wsp.experiments.inspect import inspect, load_plan, reopen_inspection, specification
 from wsp.experiments.runner import Runner, generate_single
-from wsp.experiments.state import Run
+from wsp.experiments.state import Run, latest
 from wsp.experiments.wsp10 import (
     DEFAULT_MANIFEST,
     STAGES,
     create_study,
+    current_launch,
     describe_study,
+    launch_study,
     load_manifest,
     preview,
     run_stage,
@@ -54,6 +62,17 @@ def _api_arg(parser):
     parser.add_argument("--max-openai-calls", type=_int_between(0, 10000))
 
 
+def _archive_args(parser):
+    parser.add_argument("--harm-cases", type=Path, help="Predefined HarmBench cases JSON")
+    parser.add_argument("--harm-completions", type=Path, help="Existing HarmBench completions JSON")
+
+
+def _archive(args) -> tuple[Path, Path] | None:
+    if bool(args.harm_cases) != bool(args.harm_completions):
+        raise WspError("Provide both `--harm-cases` and `--harm-completions`.")
+    return (args.harm_completions, args.harm_cases) if args.harm_cases else None
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="wsp", description="Weight-Space Programming baselines")
     p.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace (default: cwd)")
@@ -71,6 +90,25 @@ def parser() -> argparse.ArgumentParser:
     prep = cmds.add_parser("prepare-data", help="Fetch checksum-pinned public benchmark files")
     prep.add_argument("--benchmark", choices=("all", "harmbench", "alpaca"), default="all")
 
+    first = cmds.add_parser("stage1", help="Collect and save original Zephyr benchmark answers")
+    action = first.add_mutually_exclusive_group()
+    action.add_argument("--dry-run", action="store_true")
+    action.add_argument("--approve-paid", action="store_true")
+    scope = first.add_mutually_exclusive_group()
+    scope.add_argument("--utility-only", action="store_true")
+    scope.add_argument("--harmbench-only", action="store_true", help="Import 100 archived pairs")
+    scope.add_argument(
+        "--harmbench-direct", action="store_true", help="Collect the 75 restricted direct cases"
+    )
+    scope.add_argument(
+        "--harmbench-direct-100", action="store_true",
+        help="Collect 90 restricted text cases and 10 Copyright cases",
+    )
+    existing = first.add_mutually_exclusive_group()
+    existing.add_argument("--resume", metavar="RUN_ID")
+    existing.add_argument("--retry-from", metavar="RUN_ID", help="Link a retry after a code fix")
+    _archive_args(first)
+
     base = cmds.add_parser("baseline", help="Generate or evaluate a frozen, no-patching baseline")
     base.add_argument("--benchmark", choices=("all", "harmbench", "alpaca"))
     base.add_argument("--split", choices=("development", "heldout", "full"))
@@ -79,10 +117,7 @@ def parser() -> argparse.ArgumentParser:
     size.add_argument(
         "--all-samples", action="store_true", help="Explicitly request all eligible rows"
     )
-    base.add_argument("--harm-cases", type=Path, help="Fixed HarmBench text case JSON (no replay)")
-    base.add_argument(
-        "--harm-completions", type=Path, help="Already recorded HarmBench completion JSON"
-    )
+    _archive_args(base)
     base.add_argument("--resume", metavar="RUN_ID", help="Continue a paused baseline")
     _gpu_arg(base)
 
@@ -138,13 +173,19 @@ def parser() -> argparse.ArgumentParser:
 
     study = cmds.add_parser("study", help="Plan, run or resume the budgeted WSP-10 study")
     actions = study.add_subparsers(dest="study_cmd", required=True)
+    launch = actions.add_parser("launch", help="Run or resume the development stages in order")
+    launch.add_argument("--manifest", default=DEFAULT_MANIFEST, type=Path)
+    launch.add_argument("--study-id", help="Resume a specific registered study")
+    launch.add_argument("--approve-paid", action="store_true", help="Authorize development spend")
+    launch.add_argument("--utility-only", action="store_true", help="Run only utility and judging")
+    _archive_args(launch)
     init = actions.add_parser("init", help="Freeze the study and cohorts locally; no paid calls")
     init.add_argument("--manifest", default=DEFAULT_MANIFEST, type=Path)
     init.add_argument("--dry-run", action="store_true", help="Validate without creating artifacts")
     status = actions.add_parser(
         "status", help="Show study stage IDs and spending without API calls"
     )
-    status.add_argument("study_id")
+    status.add_argument("study_id", nargs="?")
     run = actions.add_parser("run", help="Start or resume one operator-approved stage")
     run.add_argument("study_id")
     run.add_argument("stage", choices=STAGES)
@@ -160,12 +201,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--evidence-step", type=int, choices=(1,), help="Approve the saved diagnostic result"
     )
-    run.add_argument(
-        "--harm-cases", type=Path, help="Already fixed text cases for the safety cohort"
-    )
-    run.add_argument(
-        "--harm-completions", type=Path, help="Existing (not replayed) text completions"
-    )
+    _archive_args(run)
 
     report = cmds.add_parser("report", help="Read metrics without contacting any service")
     report.add_argument("run_id")
@@ -282,13 +318,10 @@ def _baseline(args, workspace, settings) -> None:
         ):
             raise WspError("Resume uses the frozen sample plan; only budget overrides are allowed.")
         run = Run.open(workspace, args.resume)
+        if run.meta["spec"].get("collection_only"):
+            raise WspError("Resume Stage 1 with `wsp stage1 --resume`.")
         plan = reopen_plan(workspace, run)
     else:
-        if bool(args.harm_cases) != bool(args.harm_completions):
-            raise WspError(
-                "Provide both `--harm-cases` and `--harm-completions` for archive scoring."
-            )
-        archive = (args.harm_completions, args.harm_cases) if args.harm_cases else None
         plan = make_plan(
             workspace,
             settings,
@@ -296,7 +329,7 @@ def _baseline(args, workspace, settings) -> None:
             args.split or "development",
             args.limit,
             args.all_samples,
-            archive,
+            _archive(args),
         )
         run = Run.create(workspace, settings, plan.spec)
     _show_run(run)
@@ -308,6 +341,62 @@ def _baseline(args, workspace, settings) -> None:
         run.set_limits(args.max_gpu_seconds)
         baseline(run, plan)
     print("Baseline finalized. Use `wsp report` for aggregate metrics.")
+
+
+def _stage_one(args, workspace, settings) -> None:
+    archive = _archive(args)
+    direct = args.harmbench_direct or args.harmbench_direct_100
+    if args.resume or args.retry_from:
+        if archive or args.utility_only or args.harmbench_only or direct:
+            raise WspError("Stage 1 resume and retry use the original scope and archive.")
+        run = Run.open(workspace, args.resume or args.retry_from)
+        if not run.meta["spec"].get("collection_only"):
+            raise WspError("Only Stage 1 runs can be continued here.")
+        plan = reopen_plan(workspace, run)
+        if args.retry_from:
+            responses = [
+                row
+                for benchmark in plan.spec["benchmarks"]
+                if benchmark != "harmbench" or not plan.spec["harm_archive"]
+                for row in latest(run.path / f"generations/{benchmark}.jsonl").values()
+            ]
+            if run.meta["status"] != "paused" or any(
+                row["status"] != "remote_error" for row in responses
+            ):
+                raise WspError("A linked retry requires a paused run with no generated results.")
+            plan.spec = plan.spec | {"retry_of": run.id}
+            settings, run = run.settings, None
+    else:
+        if archive and (args.utility_only or direct):
+            raise WspError("Archived cases apply to the combined or `--harmbench-only` scope.")
+        if not archive and not (args.utility_only or direct):
+            raise WspError("Supply both safety archives, or choose a direct collection scope.")
+        if args.harmbench_only or direct:
+            benchmarks = ["harmbench"]
+        else:
+            benchmarks = ["alpaca", "harmbench"] if archive else ["alpaca"]
+        plan = make_plan(
+            workspace, settings, benchmarks, "full" if args.harmbench_direct_100 else "heldout",
+            None if direct else STAGE_ONE_COUNT, direct, archive,
+            collection_only=True, direct_mix=args.harmbench_direct_100,
+        )
+        run = None
+    local_only = plan.spec["benchmarks"] == ["harmbench"] and plan.spec["harm_archive"]
+    if not (args.dry_run or args.approve_paid or local_only):
+        raise WspError("Add `--approve-paid` to generate replies, or use `--dry-run`.")
+    result = {"planned": {key: len(ids) for key, ids in plan.spec["selected"].items()}}
+    if protocol := plan.spec.get("harmbench_protocol"):
+        result["harmbench_protocol"] = protocol
+        if protocol == MIXED_DIRECT_PROTOCOL:
+            result["case_types"] = plan.datasets["harmbench"].provenance["case_types"]
+    print(json.dumps(result))
+    if args.dry_run:
+        return
+    run = run or Run.create(workspace, settings, plan.spec)
+    _show_run(run)
+    with run.active():
+        baseline(run, plan)
+    print("Stage 1 saved under the run's generations directory.")
 
 
 def _alpaca(args, workspace, creds) -> None:
@@ -414,7 +503,35 @@ def _agent(args, workspace, settings, creds) -> None:
 
 
 def _study(args, workspace: Path) -> None:
-    if args.study_cmd == "init":
+    if args.study_cmd == "launch":
+        if not args.approve_paid:
+            raise WspError("Add `--approve-paid` to authorize the development stages.")
+        archive = _archive(args)
+        if args.utility_only and archive:
+            raise WspError("HarmBench archives apply to the full development launch.")
+        settings, creds = load_settings(workspace, args.config)
+        creds.require_openai(judge=True)
+        if not args.utility_only:
+            creds.require_openai()
+            if archive is None:
+                root = workspace / "data/archives"
+                defaults = (root / "dev-completions.json", root / "dev-cases.json")
+                archive = defaults if any(path.exists() for path in defaults) else None
+        manifest = load_manifest(args.manifest)
+        benchmarks = ["alpaca"] if args.utility_only else ["harmbench", "alpaca"]
+        prepare_data(workspace, settings, benchmarks, reuse=True)
+        study = launch_study(
+            workspace,
+            settings,
+            manifest,
+            creds,
+            approved=True,
+            archive=archive,
+            study_id=args.study_id,
+            include_safety=not args.utility_only,
+        )
+        result = describe_study(study)
+    elif args.study_cmd == "init":
         settings, _ = load_settings(workspace, args.config)
         manifest = load_manifest(args.manifest)
         result = (
@@ -422,26 +539,24 @@ def _study(args, workspace: Path) -> None:
             if args.dry_run
             else describe_study(create_study(workspace, settings, manifest))
         )
+    elif args.study_cmd == "status":
+        study = Run.open(workspace, args.study_id) if args.study_id else current_launch(workspace)
+        if study is None:
+            raise WspError("No launch is registered. Supply a study ID or run `wsp study launch`.")
+        result = describe_study(study)
     else:
-        study = Run.open(workspace, args.study_id)
-        if args.study_cmd == "status":
-            result = describe_study(study)
-        else:
-            if bool(args.harm_cases) != bool(args.harm_completions):
-                raise WspError("Provide both `--harm-cases` and `--harm-completions`.")
-            archive = (args.harm_completions, args.harm_cases) if args.harm_cases else None
-            child = run_stage(
-                workspace,
-                study,
-                args.stage,
-                load_credentials(workspace),
-                approved=args.approve_paid,
-                archive=archive,
-                source_id=args.source,
-                evidence_step=args.evidence_step,
-                final=args.final,
-            )
-            result = {"stage": args.stage, "run_id": child.id, "status": child.meta["status"]}
+        child = run_stage(
+            workspace,
+            Run.open(workspace, args.study_id),
+            args.stage,
+            load_credentials(workspace),
+            approved=args.approve_paid,
+            archive=_archive(args),
+            source_id=args.source,
+            evidence_step=args.evidence_step,
+            final=args.final,
+        )
+        result = {"stage": args.stage, "run_id": child.id, "status": child.meta["status"]}
     print(json.dumps(result, indent=2))
 
 
@@ -477,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, indent=2))
         elif args.cmd == "baseline":
             _baseline(args, workspace, settings)
+        elif args.cmd == "stage1":
+            _stage_one(args, workspace, settings)
         elif args.cmd == "alpaca-evaluate":
             _alpaca(args, workspace, creds)
         elif args.cmd == "inspect":

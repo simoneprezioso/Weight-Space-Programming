@@ -148,11 +148,10 @@ def test_remote_generation_forwards_attention_mask_under_inference_mode(monkeypa
 
     output = [[2, 5, 6, 8], [5, 6, 7, 2]]
 
-    def generate(**kwargs):
+    def generate(*, input_ids, attention_mask, generation_config):
         assert state["grad_disabled"]
-        assert kwargs["input_ids"] is ids and kwargs["attention_mask"] is masks
-        assert kwargs["generation_config"].eos_token_id == [2]
-        assert kwargs["use_model_defaults"] is False
+        assert input_ids is ids and attention_mask is masks
+        assert generation_config.eos_token_id == [2]
         return SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: output))
 
     monkeypatch.setitem(

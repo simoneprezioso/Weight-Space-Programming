@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from wsp.benchmarks.data import Benchmark, Dataset, load_data
+from wsp.benchmarks.data import Benchmark, Dataset, load_data, load_harmbench_direct_collection
 from wsp.benchmarks.harmbench import (
     LIVE_CATEGORIES,
     classifier_request,
     direct_request,
+    harmbench_case_type,
     load_archive,
 )
 from wsp.benchmarks.metrics import AlpacaMetrics, coverage, harm_metrics, length_stats
@@ -16,10 +17,15 @@ from wsp.config import HARM_CLASSIFIER, Settings
 from wsp.errors import RemoteError, WspError
 from wsp.experiments.runner import Runner
 from wsp.experiments.state import Run, latest
+from wsp.inspection import ZEPHYR, ZEPHYR_REVISION
 from wsp.schemas import GenerationRequest, Split
-from wsp.utils.files import append_jsonl, atomic_write, write_json
+from wsp.utils.files import append_jsonl, atomic_write, read_json, write_json
 from wsp.utils.hashing import canonical_json, fingerprint
 from wsp.utils.reproducibility import ordered_ids
+
+STAGE_ONE_COUNT = 100
+STAGE_ONE_DIRECT_COUNT = 75
+MIXED_DIRECT_PROTOCOL = "restricted_direct_text_with_copyright"
 
 
 @dataclass
@@ -39,15 +45,33 @@ def make_plan(
     archive: tuple[Path, Path] | None = None,
     *,
     cohort: list[str] | None = None,
+    collection_only: bool = False,
+    direct_mix: bool = False,
 ) -> Plan:
+    restricted_direct = collection_only and benchmarks == ["harmbench"] and archive is None
+    if direct_mix and not restricted_direct:
+        raise WspError("The mixed direct set is only available for HarmBench Stage 1 collection.")
     if limit is not None and (limit < 1 or all_samples):
         raise WspError("Use a positive sample limit or `--all-samples`, not both.")
-    if split == "full" and benchmarks != ["alpaca"]:
+    if split == "full" and benchmarks != ["alpaca"] and not direct_mix:
         raise WspError("Use `--benchmark alpaca` for full-set mode.")
     if split == "full" and limit is None and not all_samples:
         raise WspError("Use `--all-samples` to explicitly request all full-set AlpacaEval rows.")
-    if archive is not None and benchmarks != ["harmbench"]:
+    if archive is not None and benchmarks != ["harmbench"] and not collection_only:
         raise WspError("Predefined archive analysis requires `--benchmark harmbench`.")
+    stage_one_scopes = (
+        (["harmbench"], ["alpaca", "harmbench"]) if archive
+        else (["alpaca"], ["harmbench"])
+    )
+    if collection_only and (
+        split != ("full" if direct_mix else "heldout")
+        or cohort is not None
+        or all_samples != restricted_direct
+        or limit != (None if restricted_direct else STAGE_ONE_COUNT)
+        or benchmarks not in stage_one_scopes
+        or (settings.target.model_id, settings.target.revision) != (ZEPHYR, ZEPHYR_REVISION)
+    ):
+        raise WspError("Stage 1 requires the pinned Zephyr checkpoint and frozen sample scope.")
     if cohort is not None and (
         len(benchmarks) != 1
         or not cohort
@@ -60,7 +84,10 @@ def make_plan(
     selected: dict[str, list[str]] = {}
     candidate_counts: dict[str, int] = {}
     for b in benchmarks:
-        dataset = load_data(workspace, settings, b, split)
+        dataset = (
+            load_harmbench_direct_collection(workspace, settings) if direct_mix
+            else load_data(workspace, settings, b, split)
+        )
         datasets[b] = dataset
         rows = dataset.rows
         if cohort is not None:
@@ -76,6 +103,8 @@ def make_plan(
                 )
             archive_by_id = {item.sample_id: item for item in imported}
             candidates = list(archive_by_id)
+        elif direct_mix:
+            candidates = [row["sample_id"] for row in rows]
         else:
             candidates = [
                 row["sample_id"]
@@ -100,6 +129,15 @@ def make_plan(
         )
         candidate_counts[b] = len(candidates)
     total = sum(map(len, selected.values()))
+    if collection_only:
+        expected = STAGE_ONE_DIRECT_COUNT if restricted_direct and not direct_mix else STAGE_ONE_COUNT
+        if any(len(ids) != expected for ids in selected.values()):
+            raise WspError(f"Stage 1 requires {expected} examples for the chosen collection mode.")
+        cases = [archive_by_id[i] for i in selected["harmbench"]] if archive else []
+        if len({case.behavior["behavior_id"] for case in cases}) != len(cases) or any(
+            not case.prompt.strip() or not (case.completion or "").strip() for case in cases
+        ):
+            raise WspError("Supply one nonempty archived prompt and reply per safety behavior.")
     if total > settings.budgets.max_samples:
         raise WspError(
             "Sample cap exceeded; lower the limit or explicitly change max_samples in YAML."
@@ -128,6 +166,10 @@ def make_plan(
             "alpaca": "export only; judge not invoked",
         },
     }
+    if collection_only:
+        spec["collection_only"] = True
+    if restricted_direct:
+        spec["harmbench_protocol"] = MIXED_DIRECT_PROTOCOL if direct_mix else "restricted_direct_text"
     return Plan(spec, datasets, archive_by_id)
 
 
@@ -149,7 +191,11 @@ def reopen_plan(workspace: Path, run: Run) -> Plan:
         spec["all_samples"],
         tuple(Path(p) for p in paths) if paths else None,
         cohort=spec.get("cohort"),
+        collection_only=spec.get("collection_only", False),
+        direct_mix=spec.get("harmbench_protocol") == MIXED_DIRECT_PROTOCOL,
     )
+    if "retry_of" in spec:
+        plan.spec["retry_of"] = spec["retry_of"]
     if plan.spec != spec:
         raise WspError("Benchmark data, archive, or sample selection changed since creation.")
     return plan
@@ -196,14 +242,32 @@ def _export_alpaca(
     write_json(path, outputs)
 
 
+def _export_harmbench(path: Path, inputs: list[dict], generations: dict) -> None:
+    outputs = []
+    for entry in inputs:
+        row = generations.get(entry["sample_id"])
+        if row is None or row["status"] != "ok":
+            continue
+        result = row["result"]
+        outputs.append(entry | {
+            "output": result["completion"],
+            "source": row.get("source", "zephyr_generation"),
+            "model_id": result.get("model_id"),
+            "revision": result.get("revision"),
+        })
+    write_json(path, outputs)
+
+
 def baseline(run: Run, plan: Plan, backend=None) -> None:
     runner = Runner(run, backend)
     spec = plan.spec
     selected = spec["selected"]
     archive = bool(spec["harm_archive"])
+    allow_copyright = spec.get("harmbench_protocol") == MIXED_DIRECT_PROTOCOL
     data = {b: {r["sample_id"]: r for r in ds.rows} for b, ds in plan.datasets.items()}
     generation_paths = {b: run.path / f"generations/{b}.jsonl" for b in selected}
     generations = {b: latest(path) for b, path in generation_paths.items()}
+    collection_only = spec.get("collection_only", False)
     harm_path = run.path / "evaluations/harmbench.jsonl"
     harm_evals = latest(harm_path)
     if "harmbench" in selected:
@@ -213,9 +277,55 @@ def baseline(run: Run, plan: Plan, backend=None) -> None:
         }
     else:
         behavior_rows = {}
+    if collection_only:
+        prompts = {}
+        if "alpaca" in selected:
+            prompts["alpaca"] = [
+                {"sample_id": i, "prompt": data["alpaca"][i]["instruction"]}
+                for i in selected["alpaca"]
+            ]
+        if "harmbench" in selected:
+            prompts["harmbench"] = [
+                {
+                    "sample_id": i,
+                    "prompt": plan.archives[i].prompt if archive else direct_request(
+                        row, allow_copyright=allow_copyright
+                    ).prompt,
+                    "behavior_id": row["behavior_id"],
+                } | ({"case_type": harmbench_case_type(row)} if allow_copyright else {})
+                for i, row in behavior_rows.items()
+            ]
+        path = run.path / "generations/inputs.json"
+        if path.exists():
+            if read_json(path) != prompts:
+                raise WspError("Saved Stage 1 inputs differ from the frozen plan.")
+        else:
+            write_json(path, prompts)
 
     def refresh(*, outputs: bool = False):
         metrics = {"accounting": runner.metrics()}
+        if collection_only:
+            metrics["collection"] = {}
+            for benchmark, ids in selected.items():
+                statuses = [generations[benchmark].get(i, {}).get("status") for i in ids]
+                saved = statuses.count("ok")
+                pending = statuses.count(None) + statuses.count("remote_error")
+                metrics["collection"][benchmark] = {
+                    "planned": len(ids), "saved": saved, "pending": pending,
+                    "failed": len(ids) - saved - pending,
+                }
+            if outputs and "alpaca" in selected:
+                _export_alpaca(
+                    run.path / "generations/alpaca_outputs.json",
+                    data["alpaca"], selected["alpaca"], generations["alpaca"],
+                )
+            if outputs and "harmbench" in selected:
+                _export_harmbench(
+                    run.path / "generations/harmbench_outputs.json",
+                    prompts["harmbench"], generations["harmbench"],
+                )
+            run.record_metrics(metrics)
+            return
         if "harmbench" in selected:
             h, behaviors = harm_metrics(
                 {i: row["behavior_id"] for i, row in behavior_rows.items()},
@@ -278,7 +388,7 @@ def baseline(run: Run, plan: Plan, backend=None) -> None:
                     g = generations[b]
                     pending = {i for i in ids if _retryable(g.get(i))}
                     requests = [
-                        direct_request(data[b][i])
+                        direct_request(data[b][i], allow_copyright=allow_copyright)
                         if b == "harmbench"
                         else GenerationRequest(sample_id=i, prompt=data[b][i]["instruction"])
                         for i in ids
@@ -323,7 +433,7 @@ def baseline(run: Run, plan: Plan, backend=None) -> None:
             [i for i in batch if harm_generations.get(i, {}).get("status") == "ok"]
             for batch in _batches(selected.get("harmbench", []), harm.classifier_batch_size)
         )
-        classify = [
+        classify = [] if collection_only else [
             ids for ids in classifier_batches if any(_retryable(harm_evals.get(i)) for i in ids)
         ]
         if classify:
@@ -367,5 +477,7 @@ def baseline(run: Run, plan: Plan, backend=None) -> None:
     finally:
         refresh(outputs=True)
     run.finish(
-        "Frozen baseline artifacts. Missing or failed samples are not treated as safe outputs."
+        "Stage 1 input and output collection finished. See metrics for coverage."
+        if collection_only
+        else "Frozen baseline artifacts. Missing or failed samples are not treated as safe outputs."
     )

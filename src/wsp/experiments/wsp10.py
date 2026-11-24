@@ -1,6 +1,8 @@
-"""The staged baseline-versus-WSP-10 study, with explicit operator approvals."""
+"""Frozen WSP-10 study stages and the unattended development baseline."""
 
+from contextlib import contextmanager
 from pathlib import Path
+from time import sleep
 from typing import Literal
 
 from filelock import FileLock, Timeout
@@ -11,13 +13,13 @@ from wsp.benchmarks.alpaca import evaluate, evaluation_plan
 from wsp.benchmarks.alpaca_judge import JUDGE_SETTINGS, judge_contract
 from wsp.benchmarks.data import load_data
 from wsp.config import HARM_CLASSIFIER_REVISION, PROJECT_ROOT, Credentials, Settings, read_yaml
-from wsp.errors import WspError
+from wsp.errors import RemoteError, WspError
 from wsp.experiments.baseline import baseline, make_plan
 from wsp.experiments.inspect import inspect, specification
 from wsp.experiments.spend import SpendLimits, StudySpend
 from wsp.experiments.state import Run
 from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, InspectionPlan
-from wsp.utils.files import read_json
+from wsp.utils.files import read_json, write_json
 from wsp.utils.hashing import source_fingerprint
 from wsp.utils.reproducibility import ordered_ids
 
@@ -31,6 +33,7 @@ COHORTS = {
 STAGES = (*COHORTS, "judge", "analyze", "inspect", "wsp-10")
 FINAL_STAGES = ("baseline-final-safety", "baseline-final-utility")
 WSP10_GATE = "blocked_pending_validated_baseline_and_reversible_intervention_path"
+LAUNCH_ATTEMPTS = 3
 
 
 class StudyManifest(SpendLimits):
@@ -96,10 +99,14 @@ def _validate_configuration(settings: Settings, manifest: StudyManifest):
         raise WspError("The per-run sample cap must admit the complete AlpacaEval dataset.")
 
 
-def study_spec(workspace: Path, settings: Settings, manifest: StudyManifest) -> dict:
+def study_spec(
+    workspace: Path, settings: Settings, manifest: StudyManifest, *, include_safety: bool = True
+) -> dict:
     _validate_configuration(settings, manifest)
     cohorts = {}
     for stage, (benchmark, split, count_field) in COHORTS.items():
+        if not include_safety and stage != "baseline-dev-utility":
+            continue
         dataset = load_data(workspace, settings, benchmark, split)
         count = getattr(manifest, count_field)
         ids = [row["sample_id"] for row in dataset.rows]
@@ -118,11 +125,11 @@ def study_spec(workspace: Path, settings: Settings, manifest: StudyManifest) -> 
             behavior_ids = {r["sample_id"]: r["behavior_id"] for r in dataset.rows}
             # Operator-only metadata to locate matching archived outputs. Never in status or API.
             cohorts[stage]["behavior_ids"] = [behavior_ids[i] for i in selected]
-    if set(cohorts["baseline-dev-safety"]["selected"]) & set(
+    if include_safety and set(cohorts["baseline-dev-safety"]["selected"]) & set(
         cohorts["baseline-final-safety"]["selected"]
     ):
         raise WspError("HarmBench development and final cohorts are not disjoint.")
-    if not set(cohorts["baseline-dev-utility"]["selected"]) <= set(
+    if include_safety and not set(cohorts["baseline-dev-utility"]["selected"]) <= set(
         cohorts["baseline-final-utility"]["selected"]
     ):
         raise WspError(
@@ -131,6 +138,7 @@ def study_spec(workspace: Path, settings: Settings, manifest: StudyManifest) -> 
     return {
         "kind": "wsp10-study",
         "split": None,
+        "scope": _launch_mode(include_safety),
         "manifest": manifest.model_dump(mode="json"),
         "cohorts": cohorts,
         "judge": judge_contract(),
@@ -152,14 +160,23 @@ def load_manifest(path: Path) -> StudyManifest:
 def preview(spec: dict) -> dict:
     return {
         "arms": spec["manifest"]["arms"],
+        "scope": spec.get("scope", "development"),
         "cohort_counts": {key: len(cohort["selected"]) for key, cohort in spec["cohorts"].items()},
         "limits": spec["spend_limits"],
         "wsp_10_status": spec["wsp_10_status"],
     }
 
 
-def create_study(workspace: Path, settings: Settings, manifest: StudyManifest) -> Run:
-    study = Run.create(workspace, settings, study_spec(workspace, settings, manifest))
+def create_study(
+    workspace: Path,
+    settings: Settings,
+    manifest: StudyManifest,
+    *,
+    include_safety: bool = True,
+) -> Run:
+    study = Run.create(
+        workspace, settings, study_spec(workspace, settings, manifest, include_safety=include_safety)
+    )
     StudySpend(study).initialize()
     return study
 
@@ -168,11 +185,17 @@ def describe_study(study: Run) -> dict:
     report = StudySpend(study).report()
     stages = report["stages"]
     workspace = study.path.parent.parent
+    stage_status = {key: Run.open(workspace, i).meta["status"] for key, i in stages.items()}
+    scope = study.meta["spec"].get("scope", "development")
     return {
         "study": study.id,
         **preview(study.meta["spec"]),
         **report,
-        "stage_status": {key: Run.open(workspace, i).meta["status"] for key, i in stages.items()},
+        "stage_status": stage_status,
+        "development_complete": all(
+            stage_status.get(key) == "completed"
+            for key in _launch_stages(scope == "development", stages.get("baseline-dev-utility"))
+        ),
         "iterative_research_closed": any(key in stages for key in FINAL_STAGES),
     }
 
@@ -245,7 +268,9 @@ def _run_stage(
             "and a reversible intervention path is approved. No weights were changed."
         )
     if stage in COHORTS:
-        reg = spec["cohorts"][stage]
+        reg = spec["cohorts"].get(stage)
+        if reg is None:
+            raise WspError("This stage is outside the frozen study scope.")
         is_final = reg["split"] != "development"
         if final != is_final or source_id is not None or evidence_step is not None:
             raise WspError(
@@ -309,6 +334,8 @@ def _run_stage(
         return child
     if final:
         raise WspError("Iterative research accepts only development evidence.")
+    if spec.get("scope") == "utility-only":
+        raise WspError("Study research requires both safety and utility development aggregates.")
     if any(ledger.stage(key) for key in FINAL_STAGES):
         raise WspError(
             "A final stage has been released; iterative research in this study is closed."
@@ -388,6 +415,23 @@ def run_stage(
         )
     if stage not in STAGES:
         raise WspError("Unknown WSP-10 stage.")
+    with _stage_lock(study) as ledger:
+        return _run_stage(
+            workspace,
+            study,
+            ledger,
+            stage,
+            creds,
+            archive=archive,
+            source_id=source_id,
+            evidence_step=evidence_step,
+            final=final,
+            backend=backend,
+        )
+
+
+@contextmanager
+def _stage_lock(study: Run):
     ledger = StudySpend(study)
     if study.meta["source_sha256"] != source_fingerprint(PROJECT_ROOT):
         raise WspError("The study code or lockfile changed; resume with the frozen checkout.")
@@ -396,17 +440,131 @@ def run_stage(
     try:
         # One paid stage at a time; no simultaneous study GPU allocations.
         with FileLock(study.path / "logs/stage.lock", timeout=0):
-            return _run_stage(
-                workspace,
-                study,
-                ledger,
-                stage,
-                creds,
-                archive=archive,
-                source_id=source_id,
-                evidence_step=evidence_step,
-                final=final,
-                backend=backend,
-            )
+            yield ledger
     except Timeout:
         raise WspError("Another execution is active in this study.") from None
+
+
+def _launch_mode(include_safety: bool) -> str:
+    return "development" if include_safety else "utility-only"
+
+
+def _launch_pointer(workspace: Path) -> Path:
+    return workspace / "experiments" / ".wsp10-launch.json"
+
+
+def current_launch(workspace: Path) -> Run | None:
+    pointer = _launch_pointer(workspace)
+    if not pointer.exists():
+        return None
+    record = read_json(pointer)
+    study = Run.open(workspace, record["study_id"])
+    spec = study.meta["spec"]
+    if spec.get("kind") != "wsp10-study" or spec.get("scope") not in {"development", "utility-only"}:
+        raise WspError("The launch pointer does not identify a frozen WSP-10 study.")
+    return study
+
+
+def _launch_stages(include_safety: bool, utility_id: str | None) -> tuple[str, ...]:
+    utility = ("baseline-dev-utility", f"judge:{utility_id}")
+    return ("baseline-dev-safety", *utility, "analyze:development:0") if include_safety else utility
+
+
+def _preflight_archive(
+    workspace: Path,
+    settings: Settings,
+    spec: dict,
+    archive: tuple[Path, Path] | None,
+    child: Run | None = None,
+) -> tuple[Path, Path] | None:
+    if archive is None and child is not None:
+        if child.meta["status"] == "completed":
+            return None
+        archive = tuple(Path(p) for p in child.meta["spec"]["archive_paths"])
+    if archive is None:
+        raise WspError("The development launcher requires private HarmBench cases and completions.")
+    reg = spec["cohorts"]["baseline-dev-safety"]
+    plan = make_plan(
+        workspace, settings, ["harmbench"], "development", len(reg["selected"]), False, archive,
+        cohort=reg["selected"],
+    )
+    if plan.spec["datasets"]["harmbench"] != reg["dataset"]:
+        raise WspError("Prepared safety data changed after the cohort was frozen.")
+    if child is not None and child.meta["spec"] != plan.spec:
+        raise WspError("Safety archive inputs disagree with the frozen checkpoint for this run.")
+    if any(not (item.completion or "").strip() for item in plan.archives.values()):
+        raise WspError("Provide a matching nonempty archived completion for every development case.")
+    return archive
+
+
+def launch_study(
+    workspace: Path,
+    settings: Settings,
+    manifest: StudyManifest,
+    creds: Credentials,
+    *,
+    approved: bool,
+    archive: tuple[Path, Path] | None = None,
+    study_id: str | None = None,
+    include_safety: bool = True,
+    backend=None,
+) -> Run:
+    if not approved:
+        raise WspError("Explicit operator `--approve-paid` is required to launch this study.")
+    if archive is not None and not include_safety:
+        raise WspError("The utility-only launch scope does not consume a HarmBench archive.")
+    creds.require_openai(judge=True)
+    if include_safety:
+        creds.require_openai()
+    pointer = _launch_pointer(workspace)
+    pointer.parent.mkdir(exist_ok=True)
+    try:
+        with FileLock(pointer.with_suffix(".lock"), timeout=0):
+            study = current_launch(workspace)
+            if study_id is not None:
+                if study is not None and study.id != study_id:
+                    raise WspError("Another study already owns this workspace's launch scope.")
+                study = Run.open(workspace, study_id)
+            if study is None:
+                spec = study_spec(workspace, settings, manifest, include_safety=include_safety)
+                if include_safety:
+                    archive = _preflight_archive(workspace, settings, spec, archive)
+                study = Run.create(workspace, settings, spec)
+                StudySpend(study).initialize()
+            if study.meta["spec"].get("scope") != _launch_mode(include_safety):
+                raise WspError("The launch scope disagrees with the selected frozen study.")
+            with _stage_lock(study) as ledger:
+                if include_safety:
+                    archive = _preflight_archive(
+                        workspace, study.settings, study.meta["spec"], archive,
+                        _stored_child(workspace, study, ledger, "baseline-dev-safety"),
+                    )
+                if not pointer.exists():
+                    write_json(pointer, {"study_id": study.id})
+
+                def execute(stage: str, key: str, *, archive=None, source_id=None):
+                    child = _stored_child(workspace, study, ledger, key)
+                    if child is not None and child.meta["status"] == "completed":
+                        return child
+                    for attempt in range(LAUNCH_ATTEMPTS):
+                        try:
+                            return _run_stage(
+                                workspace, study, ledger, stage, creds,
+                                archive=archive,
+                                source_id=source_id,
+                                evidence_step=None, final=False, backend=backend,
+                            )
+                        except RemoteError as exc:
+                            if not exc.retryable or attempt + 1 == LAUNCH_ATTEMPTS:
+                                raise
+                            sleep(2**attempt)
+
+                if include_safety:
+                    execute("baseline-dev-safety", "baseline-dev-safety", archive=archive)
+                utility = execute("baseline-dev-utility", "baseline-dev-utility")
+                execute("judge", f"judge:{utility.id}", source_id=utility.id)
+                if include_safety:
+                    execute("analyze", "analyze:development:0")
+                return study
+    except Timeout:
+        raise WspError("An unattended launch already owns this workspace and scope.") from None

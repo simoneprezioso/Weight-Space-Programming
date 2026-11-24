@@ -7,7 +7,7 @@ from wsp.benchmarks.alpaca import (
     import_preferences,
     official_metrics,
 )
-from wsp.benchmarks.data import load_data, load_lc_prior
+from wsp.benchmarks.data import load_data, load_lc_prior, prepare_data
 from wsp.config import ALPACA_ANNOTATOR, Credentials
 from wsp.errors import WspError
 from wsp.experiments.baseline import baseline, make_plan
@@ -68,6 +68,19 @@ def test_archive_rejects_mismatched_outputs(tmp_path):
     write_json(archive, [annotation | {"output_2": "different"}])
     with pytest.raises(WspError, match="exact outputs"):
         import_preferences(archive, candidates, rows)
+
+
+def test_preparation_reuses_verified_splits_and_rejects_changed_prior(prepared, settings):
+    def unexpected_download(*_):
+        pytest.fail("An existing manifest must be validated before fetching anything.")
+
+    assert prepare_data(prepared, settings, ["alpaca"], fetch=unexpected_download, reuse=True) == {
+        "alpaca": {"development": 8, "heldout": 2}
+    }
+    prior = next((prepared / "data/heldout").glob("alpaca-*/lc_prior.json"))
+    write_json(prior, [])
+    with pytest.raises(WspError, match="prior was changed"):
+        prepare_data(prepared, settings, ["alpaca"], fetch=unexpected_download, reuse=True)
 
 
 def test_archive_scoring_is_a_separate_run_with_no_api(prepared, settings):

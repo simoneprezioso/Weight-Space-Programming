@@ -61,9 +61,8 @@ budget enforcement, and held-out isolation. Any later authorized intervention mu
 a separate derived checkpoint, with a signed-off manifest binding parent revision and
 fingerprint, exact touched coordinates, before/after bytes, and artifact digests. Test
 bit-exact rollback against the parent and never overwrite the original Volume entry.
-Keep future controls, pass accounts, budget arms, and separately billed evaluation
-results linked to the applicable checkpoint. The current read-only implementation does
-not apply patches or claim that rollback of future edits has been validated.
+Keep future controls, pass counts, and evaluation results linked to the applicable
+checkpoint. Patch application and rollback validation are pending.
 
 ## Before evaluating
 
@@ -193,5 +192,5 @@ Local Python 3.11 tests use installed SDKs or mocks and exercise CPU AlpacaEval 
 The optional tiny random Mistral tests check tensors and hook behavior on CPU without
 loading Zephyr. Public data checksums and both tokenizer loads were checked without
 fetching weights. Modal image build, live GPU execution, BF16 Zephyr introspection,
-the live classifier, and authenticated OpenAI access remain unverified. No paid
-calls or baseline measurements were made at initialization.
+the live classifier, and authenticated OpenAI access remain unverified. Baseline
+measurements are pending.

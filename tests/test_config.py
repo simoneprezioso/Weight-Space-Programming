@@ -19,7 +19,7 @@ def test_config_defaults(settings):
 
 def test_env_overrides_and_no_secret_in_config(tmp_path, settings, monkeypatch):
     (tmp_path / ".env").write_text(
-        "OPENAI_API_KEY=private-test\nMODAL_GPU=A100\nHF_TOKEN=hf-test\nTARGET_MODEL_REVISION=\n",
+        "OPENAI_API_KEY=private-test\nMODAL_GPU=A100\nTARGET_MODEL_REVISION=\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("MAX_GPU_SECONDS", "80")
@@ -34,7 +34,6 @@ def test_env_overrides_and_no_secret_in_config(tmp_path, settings, monkeypatch):
 
 def test_missing_credentials():
     creds = Credentials()
-    assert creds.hf_token is None
     with pytest.raises(WspError, match="OPENAI_API_KEY"):
         creds.require_openai()
     with pytest.raises(WspError, match="ALPACA_EVAL_OPENAI_API_KEY"):

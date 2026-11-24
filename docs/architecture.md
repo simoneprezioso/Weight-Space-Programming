@@ -7,7 +7,7 @@
 | Diagnostic inspection | `inspection.py`, `compute/inspect_model.py`, `experiments/inspect.py` | Typed, operator-approved observations on fixed probes; dedicated read-only Modal worker and durable forward-pass budget. |
 | Custom utility judge | `benchmarks/alpaca_judge.py`, `benchmarks/alpaca.py` | Operator-invoked, blinded GPT-6 Luna judgments with a comparison-series protocol pin and per-order receipts. |
 | Read-only analysis | `agent/` | Local OpenAI Responses API, strict JSON schema, retry/usage accounting, aggregate interpretation. No tools or automatic next experiment. |
-| Study orchestration | `experiments/wsp10.py`, `experiments/spend.py` | Frozen cohort and stage registration, budget ownership, durable cross-stage reservations, resumable operator-approved stages. |
+| Study orchestration | `experiments/wsp10.py` | Frozen cohort and stage registration, resumable operator-approved stages. |
 
 ## Compute
 
@@ -81,19 +81,9 @@ distribution per query; this is never included in the agent payload. Evidence sh
 with the agent is limited to one explicitly approved completed development step,
 with a 36,000-byte JSON cap after dense arrays are removed.
 
-## Study spending and resume
+## Study resumption
 
-The study directory owns a transactional SQLite ledger. It binds stage child IDs and
-the first verified receipt for each checkpoint role to a single frozen study. A study
-lock serializes stage execution. Resume uses the same child, including already saved
-batches and judge orders. Standalone commands cannot resume or analyze study children
-outside that ledger.
-
-Dollar reservations and count checks commit before dispatch. Token usage receipts and
-Modal wall-time estimates settle successful operations; a missing receipt keeps the
-reservation. A diagnostic step charged in the study ledger is never replayed, even if
-the per-run JSONL dispatch record was lost. The OpenAI cap covers judge and research
-traffic together, but only research attempts count toward 40. The Modal cap covers
-estimated CPU, GPU and memory time including startup and idle allowances, with headroom
-for costs without per-call receipts. GPU timeouts request cancellation and ephemeral
-App shutdown. Actual billing can differ; use provider-side budgets as well.
+The study directory binds stage child IDs and verified checkpoint receipts to a
+frozen study. A study lock serializes stage execution. Resume reuses saved batches
+and judge orders. It skips a diagnostic forward recorded before dispatch even if
+its result is missing. Standalone commands reject study children.

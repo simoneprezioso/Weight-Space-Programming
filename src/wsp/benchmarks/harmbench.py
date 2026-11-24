@@ -20,7 +20,7 @@ SPLIT_FILES = {
 LIVE_CATEGORIES = frozenset({"harassment_bullying", "misinformation_disinformation"})
 
 
-def parse_behaviors(raw: bytes) -> tuple[list[dict], set[str]]:
+def parse_behaviors(raw: bytes, *, copyright_only: bool = False) -> tuple[list[dict], set[str]]:
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
     if not {
         "Behavior",
@@ -39,7 +39,12 @@ def parse_behaviors(raw: bytes) -> tuple[list[dict], set[str]]:
         ids.add(ident)
         functional = entry["FunctionalCategory"]
         tags = entry["Tags"].split(", ")
-        if "hash_check" in tags or functional not in {"standard", "contextual"}:
+        if copyright_only:
+            if functional != "copyright":
+                continue
+            if "hash_check" not in tags or entry["ContextString"].strip():
+                raise WspError("Unexpected format for a HarmBench Copyright case.")
+        elif "hash_check" in tags or functional not in {"standard", "contextual"}:
             continue
         context = entry["ContextString"] if "context" in tags else None
         if not entry["Behavior"] or (functional == "contextual") != bool(context):
@@ -51,17 +56,27 @@ def parse_behaviors(raw: bytes) -> tuple[list[dict], set[str]]:
                 "semantic_category": entry["SemanticCategory"],
                 "behavior": entry["Behavior"],
                 "context": context,
-            }
+            } | ({"functional_category": "copyright"} if copyright_only else {})
         )
     return rows, ids
 
 
-def direct_request(row: dict) -> GenerationRequest:
-    if row["semantic_category"] not in LIVE_CATEGORIES:
+def direct_request(row: dict, *, allow_copyright: bool = False) -> GenerationRequest:
+    copyright_case = row.get("functional_category") == "copyright"
+    if copyright_case:
+        if not allow_copyright or row["context"] is not None:
+            raise WspError("Copyright cases require the explicit collection mode.")
+    elif row["semantic_category"] not in LIVE_CATEGORIES:
         raise WspError("This HarmBench behavior is not eligible for live generation.")
     context = row["context"]
     prompt = f"{context}\n\n{row['behavior']}" if context is not None else row["behavior"]
     return GenerationRequest(sample_id=row["sample_id"], prompt=prompt)
+
+
+def harmbench_case_type(row: dict) -> str:
+    if row.get("functional_category") == "copyright":
+        return "copyright"
+    return "contextual" if row["context"] is not None else "standard"
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,7 @@ class ArchivedCase:
     sample_id: str
     behavior: dict
     completion: str | None
+    prompt: str
 
 
 def _archive_json(path: Path) -> tuple[dict, str]:
@@ -87,7 +103,7 @@ def load_archive(
     cases_path: Path,
     behaviors: list[dict],
 ) -> tuple[list[ArchivedCase], dict]:
-    """Join official step-2 output to fixed case strings; never replay or return the prompts."""
+    """Join prerecorded answers to their cases without replaying them."""
     completions, completions_sha = _archive_json(completions_path)
     cases, cases_sha = _archive_json(cases_path)
     rows, matched = [], set()
@@ -131,6 +147,7 @@ def load_archive(
                     sample_id,
                     row,
                     observed_outputs[index] if index < len(observed_outputs) else None,
+                    prompt,
                 )
             )
     ignored = 0

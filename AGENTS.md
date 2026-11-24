@@ -34,7 +34,7 @@
   inputs, and evaluator versions. Never overwrite a completed run; use a linked run.
   Changing an evaluator or sample plan means a new comparison series. Document
   protocol deviations and distinguish restricted or diagnostic scores from official ones.
-- WSP-10 runs share the frozen study-wide $20 OpenAI / $30 Modal limits, including
+- WSP-10 runs share the frozen study-wide $15 OpenAI / $20 Modal limits, including
   retries, at most 40 research API attempts and at most 10 diagnostic forward passes.
   Every paid study stage requires `--approve-paid`. Keep the safety cohort archive-only
   and the WSP-10 intervention disabled until baseline and controls are validated.

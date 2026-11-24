@@ -8,6 +8,7 @@ from typing import Literal
 from filelock import FileLock, Timeout
 from pydantic import ValidationError
 
+from wsp.agent import client as agent_client
 from wsp.agent.client import NO_PROMPT_CACHE, STANDARD_TIER, OpenAITransport
 from wsp.config import Credentials, OpenAISettings, TokenRates
 from wsp.errors import WspError
@@ -75,7 +76,11 @@ def judge_contract() -> dict:
         "verdict_schema_sha256": fingerprint(Verdict.model_json_schema()),
         "implementation_sha256": {
             path.name: sha256_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
-            for path in (implementation, implementation.with_name("alpaca.py"))
+            for path in (
+                implementation,
+                implementation.with_name("alpaca.py"),
+                Path(agent_client.__file__),
+            )
         },
         "request_fields": ["instruction", "response_a", "response_b"],
         "ordering": {
@@ -108,10 +113,15 @@ def candidate_credit(orientation: Orientation, winner: Choice) -> float:
 
 def contains_identity(text: str, identifiers: frozenset[str]) -> bool:
     def normalize(s: str) -> str:
-        return unicodedata.normalize("NFKC", s).casefold()
+        return unicodedata.normalize("NFKC", s).casefold().replace("β", "beta")
 
     normalized = normalize(text)
-    return any(normalize(value) in normalized for value in identifiers)
+    for value in identifiers:
+        # Known model names can span ordinary spaces, dashes, or underscores.
+        terms = re.findall(r"[^\W_]+", normalize(value))
+        if terms and re.search(r"[\W_]*".join(terms), normalized):
+            return True
+    return False
 
 
 class JudgeChanged(WspError):

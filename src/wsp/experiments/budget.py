@@ -177,14 +177,15 @@ class RunBudget:
                 )
             account = "benchmark_inference" if spec["kind"] == "baseline" else "other"
         idle = self.run.settings.modal.idle_seconds
-        timeout = min(requested_timeout, self.can_start_gpu())
+        affordable = self.can_start_gpu()
+        timeout = min(requested_timeout, affordable)
         charge, rate = None, 0.0
         if self.study:
+            # The server may run for its configured timeout even if local cancellation fails.
+            # Reserve the whole window before dispatching, independent of the local wait.
+            if affordable < requested_timeout:
+                raise BudgetExceeded("The remaining study budget cannot reserve a full GPU call.")
             rate = self._modal_rate(gpu=True)
-            # Small rounding buffer; the SQLite ledger rounds reservations up to a microdollar.
-            timeout = min(timeout, self.study.remaining("modal") / rate - idle - 0.01)
-            if timeout < 1:
-                raise BudgetExceeded("Study-wide Modal spending limit reached.")
             if forward_passes and step in self.spent_forward_steps():
                 raise WspError("An already charged diagnostic step cannot be dispatched again.")
             charge = self.study.reserve(

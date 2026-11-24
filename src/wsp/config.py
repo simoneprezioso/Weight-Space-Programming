@@ -96,7 +96,6 @@ class Settings(Schema):
 class Credentials(Schema):
     openai_key: SecretStr | None = Field(default=None, repr=False)
     judge_key: SecretStr | None = Field(default=None, repr=False)
-    hf_token: SecretStr | None = Field(default=None, repr=False)
 
     def require_openai(self, *, judge: bool = False) -> str:
         secret = self.judge_key if judge else self.openai_key
@@ -130,7 +129,6 @@ def _credentials(env: dict) -> Credentials:
     return Credentials(
         openai_key=_value(env, "OPENAI_API_KEY"),
         judge_key=_value(env, "ALPACA_EVAL_OPENAI_API_KEY"),
-        hf_token=_value(env, "HF_TOKEN"),
     )
 
 

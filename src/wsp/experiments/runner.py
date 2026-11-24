@@ -25,25 +25,39 @@ from wsp.utils.reproducibility import batch_seed
 
 Phase = Literal["generation", "classification", "inspection"]
 LIVE_CHECKPOINT_ROLES = ("target", "harmbench_classifier")
+TRANSIENT_MODAL_ERRORS = (
+    TimeoutError,
+    modal.exception.TimeoutError,
+    modal.exception.ConnectionError,
+    modal.exception.InternalError,
+    modal.exception.ServiceError,
+)
 
 
 def _wait(method, args: tuple, deadline: float):
-    call = method.spawn(*args)
+    call = None
     try:
+        if deadline <= monotonic():
+            raise RemoteError("The Modal deadline expired before dispatch.")
+        call = method.spawn(*args)
         left = deadline - monotonic()
         if left <= 0:
             raise TimeoutError()
         return call.get(timeout=left)
     except BaseException as exc:
-        try:
-            call.cancel(terminate_containers=True)
-        except Exception:
-            pass  # Non-detached app shutdown is the second line of cancellation.
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        if call is not None:
+            try:
+                call.cancel(terminate_containers=True)
+            except Exception:
+                pass  # Non-detached app shutdown is the second line of cancellation.
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, RemoteError)):
             raise
         if isinstance(exc, (TimeoutError, modal.exception.TimeoutError)):
             raise RemoteError("Modal call timed out; cancellation was requested.") from None
-        raise RemoteError(f"Modal call failed ({type(exc).__name__}).") from None
+        raise RemoteError(
+            f"Modal call failed ({type(exc).__name__}).",
+            retryable=isinstance(exc, TRANSIENT_MODAL_ERRORS),
+        ) from None
 
 
 class ModalBackend:
@@ -117,7 +131,8 @@ class Runner:
             raise
         except Exception as exc:
             raise RemoteError(
-                f"Modal checkpoint preparation failed ({type(exc).__name__})."
+                f"Modal checkpoint preparation failed ({type(exc).__name__}).",
+                retryable=isinstance(exc, TRANSIENT_MODAL_ERRORS),
             ) from None
         finally:
             event(
@@ -141,6 +156,8 @@ class Runner:
         hardware = self.run.meta["hardware"]
         current = runtime.hardware.model_dump(mode="json")
         event(self.runtime_path, "batch", phase=phase, **runtime.model_dump(mode="json"))
+        if self.budget.study:
+            self.budget.study.pin_hardware(phase, runtime.hardware)
         if phase not in hardware:
             self.run.update(hardware=hardware | {phase: current})
         elif hardware[phase] != current:
@@ -175,7 +192,10 @@ class Runner:
                     except (RemoteError, WspError):
                         raise
                     except Exception as exc:
-                        raise RemoteError(f"Remote batch failed ({type(exc).__name__}).") from None
+                        raise RemoteError(
+                            f"Remote batch failed ({type(exc).__name__}).",
+                            retryable=isinstance(exc, TRANSIENT_MODAL_ERRORS),
+                        ) from None
                     finally:
                         self.budget.finish_gpu(res, outcome=outcome)
 
@@ -184,7 +204,8 @@ class Runner:
             raise
         except modal.exception.Error as exc:
             raise RemoteError(
-                f"Modal app failed ({type(exc).__name__}); check Modal setup."
+                f"Modal app failed ({type(exc).__name__}); check Modal setup.",
+                retryable=isinstance(exc, TRANSIENT_MODAL_ERRORS),
             ) from None
 
     @contextmanager
@@ -204,7 +225,10 @@ class Runner:
                     schema = GenerationBatch if phase == "generation" else ClassificationBatch
                     batch = schema.model_validate(payload)
                     if [row.sample_id for row in batch.rows] != ids:
-                        raise RemoteError("Remote batch sample receipt did not match the request.")
+                        raise RemoteError(
+                            "Remote batch sample receipt did not match the request.",
+                            retryable=False,
+                        )
                     if phase == "generation" and any(
                         row.model_id != proof.model_id
                         or row.revision != proof.revision
@@ -212,7 +236,9 @@ class Runner:
                         or row.generation_config.batch_seed != seed
                         for row in batch.rows
                     ):
-                        raise RemoteError("Remote generation provenance did not match the run.")
+                        raise RemoteError(
+                            "Remote generation provenance did not match the run.", retryable=False
+                        )
                     return batch
 
                 return invoke(args, validate).rows
@@ -232,7 +258,8 @@ class Runner:
                     receipt = InspectionReceipt.model_validate(payload)
                     if not receipt.matches(query, proof):
                         raise RemoteError(
-                            "Inspection receipt did not match the pinned query and checkpoint."
+                            "Inspection receipt did not match the pinned query and checkpoint.",
+                            retryable=False,
                         )
                     return receipt
 

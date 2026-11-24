@@ -24,7 +24,12 @@ from wsp.experiments.inspect import inspect, reopen_inspection, specification
 from wsp.experiments.runner import ModalBackend
 from wsp.experiments.spend import StudySpend
 from wsp.experiments.state import Run
-from wsp.experiments.wsp10 import DEFAULT_MANIFEST, create_study, load_manifest, run_stage
+from wsp.experiments.wsp10 import (
+    DEFAULT_MANIFEST,
+    create_study,
+    load_manifest,
+    run_stage,
+)
 from wsp.inspection import InspectionPlan
 from wsp.utils.files import read_json, read_jsonl, write_json
 
@@ -114,8 +119,8 @@ def test_offline_preflight_and_hard_gate(study_workspace, study, monkeypatch, ca
     }
     assert plan["limits"]["agent_inference_calls"] == 10
     assert plan["limits"]["research_api_requests"] == 40
-    assert plan["limits"]["openai_usd"] == 20
-    assert plan["limits"]["modal_usd"] == 30
+    assert plan["limits"]["openai_usd"] == 15
+    assert plan["limits"]["modal_usd"] == 20
     cohorts = study.meta["spec"]["cohorts"]
     assert set(cohorts["baseline-dev-safety"]["selected"]).isdisjoint(
         cohorts["baseline-final-safety"]["selected"]
@@ -145,7 +150,7 @@ def test_archives_only_classify_and_checkpoint_resume(study_workspace, study):
     child = Run.open(study_workspace, ledger.stage(name))
     assert child.meta["status"] == "paused" and not backend.gen_calls
     assert ("cache", HARM_CLASSIFIER) in backend.events
-    assert ledger.remaining("modal") < 27
+    assert ledger.remaining("modal") < 17
     assert (
         sum(
             r["operations"]
@@ -330,8 +335,8 @@ def test_mocked_study_iteration_and_final_isolation(study_workspace, settings, m
     assert workloads["openai", "research"] == 2
     assert workloads["openai", "alpaca-custom-judge"] == 41
     assert workloads["modal", "agent_inference"] == 1
-    assert 0 < limits["remaining_usd"]["modal"] < 27
-    assert 0 < limits["remaining_usd"]["openai"] < 20
+    assert 0 < limits["remaining_usd"]["modal"] < 17
+    assert 0 < limits["remaining_usd"]["openai"] < 15
     assert len(calls) == 42
 
 
@@ -365,7 +370,7 @@ def test_study_keeps_forward_reservation_even_if_local_log_is_lost(study):
     assert not backend.events
     metrics = read_json(child.verify_artifact("metrics.json"))["inspection"]
     assert metrics["forward_passes_charged"] == 1 and metrics["failed_steps"] == 1
-    assert ledger.remaining("modal") == 26
+    assert ledger.remaining("modal") == 16
 
 
 def test_shared_counters_across_child_runs_and_budget_isolation(study):
@@ -382,9 +387,9 @@ def test_shared_counters_across_child_runs_and_budget_isolation(study):
     with pytest.raises(BudgetExceeded, match="research"):
         ledger.reserve(next_child.id, "openai", "research", 0.1)
     ledger.settle(ledger.reserve(next_child.id, "openai", "alpaca-custom-judge", 0.1), 0.02)
-    assert ledger.remaining("openai") == 19.58
+    assert ledger.remaining("openai") == 14.58
     with pytest.raises(BudgetExceeded, match="Modal|modal"):
-        ledger.reserve(next_child.id, "modal", "benchmark_inference", 27)
+        ledger.reserve(next_child.id, "modal", "benchmark_inference", 17)
 
 
 def test_reservations_are_atomic_and_never_reset_on_reopen(study):
@@ -401,9 +406,9 @@ def test_reservations_are_atomic_and_never_reset_on_reopen(study):
         reservations = list(filter(None, pool.map(reserve, children)))
     assert len(reservations) == 1
     restarted = StudySpend(Run.open(study.path.parent.parent, study.id))
-    assert restarted.remaining("openai") == 9
+    assert restarted.remaining("openai") == 4
     restarted.settle(reservations[0], None)
-    assert restarted.remaining("openai") == 9
+    assert restarted.remaining("openai") == 4
     (row,) = restarted.report()["spending"]
     assert row["state"] == "unreceipted" and row["accounted_usd"] == 11
     restarted.path.unlink()
@@ -426,7 +431,7 @@ def test_failed_api_attempt_counts_and_budget_denial_stops_before_dispatch(study
         },
     ) == pytest.approx(0.00372)
     assert api_reservation(rates, {"max_output_tokens": 200}) > 0.002
-    ledger.reserve(run.id, "openai", "research", 19.9)
+    ledger.reserve(run.id, "openai", "research", 14.9)
     attempts = []
 
     def retryable(**kwargs):

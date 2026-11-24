@@ -75,6 +75,10 @@ class OpenAITransport:
             base_url="https://api.openai.com/v1",
             timeout=settings.timeout_seconds,
             max_retries=0,
+            # The project-scoped key selects the project. Never inherit a shared
+            # OpenAI-Project/Organization header from the operator's environment.
+            default_headers={"OpenAI-Project": openai.omit, "OpenAI-Organization": openai.omit},
+            http_client=openai.DefaultHttpxClient(trust_env=False, follow_redirects=False),
         )
         self.sleep = sleeper
 
@@ -98,7 +102,7 @@ class OpenAITransport:
                     isinstance(exc, openai.APIConnectionError)
                     or status in {408, 409, 429}
                     or (status is not None and status >= 500)
-                )
+                ) and getattr(exc, "code", None) not in {"insufficient_quota", "billing_hard_limit_reached"}
                 self.budget.finish_api(key, outcome=type(exc).__name__, http_status=status)
                 if retryable and n + 1 < self.settings.max_attempts:
                     self.budget.ensure_api()
@@ -161,6 +165,7 @@ class OpenAITransport:
                 re.escape(config.model) + r"(?:-\d{4}-\d{2}-\d{2})?", actual
             ):
                 raise WspError("The research response did not report the frozen model family.")
+            self.budget.study.pin_research_model(actual)
         if not response.output_text:
             raise WspError("OpenAI returned no structured output (possibly a refusal).")
         try:

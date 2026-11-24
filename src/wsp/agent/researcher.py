@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from wsp.agent.client import OpenAITransport
 from wsp.agent.prompts import RESEARCH_SYSTEM
@@ -12,18 +12,23 @@ from wsp.experiments.budget import RunBudget
 from wsp.experiments.inspect import read_receipt, specification
 from wsp.experiments.state import Run
 from wsp.inspection import (
+    Activation,
+    CatalogEvidence,
     CatalogRead,
-    Evidence,
+    Distribution,
     ForwardEvidence,
+    ForwardRead,
     Head,
     InspectionMetrics,
     InspectionPlan,
     Layer,
     Position,
     Probe,
+    Token,
+    WeightEvidence,
     WeightRead,
 )
-from wsp.schemas import Schema
+from wsp.schemas import Count, Rate, Schema
 from wsp.utils.files import read_json, write_json
 from wsp.utils.hashing import canonical_json, fingerprint
 
@@ -51,6 +56,11 @@ class ProposedForward(Schema):
     positions: tuple[Position, ...] = Field(min_length=1, max_length=2)
     heads: tuple[Head, ...] = Field(max_length=2)
 
+    @model_validator(mode="after")
+    def validate_query(self):
+        ForwardRead.model_validate(self.model_dump())
+        return self
+
 
 class StudyResearchAnalysis(ResearchAnalysis):
     diagnostic_request: ProposedForward | CatalogRead | WeightRead | None
@@ -60,15 +70,70 @@ class SmokeReply(Schema):
     status: Literal["ok"]
 
 
+class ResearchDistribution(Distribution):
+    dense: None = None
+
+
+class AttentionSummary(Schema):
+    layer: Layer
+    query_head: Head
+    query_position: Count
+    peak_key_position: Count
+    peak_probability: Rate
+
+
+class ResearchProbe(Schema):
+    probe: Probe
+    input_token_ids: list[Token]
+    distributions: list[ResearchDistribution]
+    activations: list[Activation]
+    attention: list[AttentionSummary]
+
+
+class ResearchForwardEvidence(Schema):
+    kind: Literal["forward"] = "forward"
+    probes: list[ResearchProbe]
+
+
 class DiagnosticObservation(Schema):
     metrics: InspectionMetrics
-    evidence: Evidence | None
+    evidence: CatalogEvidence | WeightEvidence | ResearchForwardEvidence | None
 
 
 class Observation(Schema):
     harmbench: HarmMetrics | None
     alpaca: AlpacaMetrics | None
     inspection: DiagnosticObservation | None = None
+
+
+def _forward_observation(evidence: ForwardEvidence) -> ResearchForwardEvidence:
+    probes = []
+    for probe in evidence.probes:
+        attention = []
+        for head in probe.attention:
+            probability, key = max(zip(head.probability, head.key_positions, strict=True))
+            attention.append(
+                AttentionSummary(
+                    layer=head.layer,
+                    query_head=head.query_head,
+                    query_position=head.query_position,
+                    peak_key_position=key,
+                    peak_probability=probability,
+                )
+            )
+        probes.append(
+            ResearchProbe(
+                probe=probe.probe,
+                input_token_ids=probe.input_token_ids,
+                distributions=[
+                    ResearchDistribution.model_validate(d.model_dump(exclude={"dense"}))
+                    for d in probe.distributions
+                ],
+                activations=probe.activations,
+                attention=attention,
+            )
+        )
+    return ResearchForwardEvidence(probes=probes)
 
 
 def _inspection_observation(
@@ -87,21 +152,7 @@ def _inspection_observation(
         query = plan.steps[evidence_step - 1]
         evidence = read_receipt(source, evidence_step, query, finalized=True).evidence
         if isinstance(evidence, ForwardEvidence):
-            # Full distributions stay in the private artifact, even when a step is shared.
-            evidence = evidence.model_copy(
-                update={
-                    "probes": [
-                        p.model_copy(
-                            update={
-                                "distributions": [
-                                    d.model_copy(update={"dense": None}) for d in p.distributions
-                                ]
-                            }
-                        )
-                        for p in evidence.probes
-                    ],
-                }
-            )
+            evidence = _forward_observation(evidence)
         if len(canonical_json(evidence.model_dump(mode="json"))) > MAX_EVIDENCE_BYTES:
             raise WspError(
                 "Evidence exceeds the research payload cap. Use a narrower diagnostic plan."
@@ -255,6 +306,10 @@ def analyze(
     transport_type=OpenAITransport,
 ) -> None:
     blob = observation.model_dump(mode="json")
+    try:
+        Observation.model_validate(blob)
+    except ValidationError:
+        raise WspError("The research observation did not match the safe schema.") from None
     spec = run.meta["spec"]
     if (
         run.meta["status"] != "running"
@@ -268,10 +323,6 @@ def analyze(
         evidence = observation.inspection.evidence
         if (
             (evidence is not None) != (spec.get("evidence_step") is not None)
-            or (
-                isinstance(evidence, ForwardEvidence)
-                and any(d.dense is not None for p in evidence.probes for d in p.distributions)
-            )
             or (
                 evidence
                 and len(canonical_json(evidence.model_dump(mode="json"))) > MAX_EVIDENCE_BYTES

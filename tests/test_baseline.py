@@ -2,6 +2,8 @@ from contextlib import contextmanager
 
 import pytest
 
+from wsp.benchmarks.data import Dataset, load_data
+from wsp.benchmarks.harmbench import direct_request, parse_behaviors
 from wsp.config import HARM_CLASSIFIER
 from wsp.errors import RemoteError, WspError
 from wsp.experiments.baseline import baseline, make_plan, reopen_plan
@@ -16,6 +18,7 @@ class Backend:
         self.worker_proof = None
         self.fail = fail_first_classifier
         self.gen_calls = 0
+        self.generation_requests = []
         self.alpaca_output = "TEST_PRIVATE_GENERATION"
 
     def cache(self, request):
@@ -43,6 +46,7 @@ class Backend:
         if method == "generation":
             self.gen_calls += 1
             requests, cfg, seed = args
+            self.generation_requests.extend(requests)
             rows = [
                 {
                     "sample_id": r["sample_id"],
@@ -85,6 +89,99 @@ class Backend:
                 },
             },
         }
+
+
+@pytest.mark.parametrize("benchmarks", [["alpaca", "harmbench"], ["harmbench"]])
+def test_stage_one_saves_archived_pairs_without_scoring(prepared, settings, monkeypatch, benchmarks):
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 2)
+    cases = prepared / "cases.json"
+    completions = prepared / "completions.json"
+    write_json(cases, {i: [f"toy case {i}"] for i in ("g", "h")})
+    write_json(completions, {
+        i: [{"test_case": f"toy case {i}", "generation": "saved answer"}]
+        for i in ("g", "h")
+    })
+    plan = make_plan(
+        prepared, settings, benchmarks, "heldout", 2, False,
+        (completions, cases), collection_only=True,
+    )
+    run = Run.create(prepared, settings, plan.spec)
+    backend = Backend()
+    with run.active():
+        baseline(run, reopen_plan(prepared, run), backend=backend)
+
+    inputs = read_json(run.verify_artifact("generations/inputs.json"))
+    for name in benchmarks:
+        replies = latest(run.verify_artifact(f"generations/{name}.jsonl"))
+        assert list(replies) == [row["sample_id"] for row in inputs[name]]
+        assert all(row["status"] == "ok" for row in replies.values())
+    assert {row["prompt"] for row in inputs["harmbench"]} == {"toy case g", "toy case h"}
+    assert all(phase != "classification" for _, phase in backend.events)
+    assert backend.gen_calls == int("alpaca" in benchmarks)
+    pairs = read_json(run.verify_artifact("generations/harmbench_outputs.json"))
+    assert pairs == [
+        entry | {"source": "precomputed", "output": "saved answer", "model_id": None,
+                 "revision": None}
+        for entry in inputs["harmbench"]
+    ]
+    metrics = read_json(run.verify_artifact("metrics.json"))
+    assert metrics["collection"] == dict.fromkeys(
+        benchmarks, {"planned": 2, "saved": 2, "pending": 0, "failed": 0}
+    )
+
+
+def test_stage_one_direct_harmbench_saves_exact_dispatched_pairs(prepared, settings, monkeypatch):
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_DIRECT_COUNT", 2)
+    plan = make_plan(prepared, settings, ["harmbench"], "heldout", None, True, collection_only=True)
+    run = Run.create(prepared, settings, plan.spec)
+    backend = Backend()
+    with run.active():
+        baseline(run, reopen_plan(prepared, run), backend=backend)
+
+    assert run.meta["spec"]["harmbench_protocol"] == "restricted_direct_text"
+    inputs = read_json(run.verify_artifact("generations/inputs.json"))["harmbench"]
+    assert {row["behavior_id"] for row in inputs} == {"g", "h"}
+    assert backend.generation_requests == [
+        {"sample_id": row["sample_id"], "prompt": row["prompt"]} for row in inputs
+    ]
+    pairs = read_json(run.verify_artifact("generations/harmbench_outputs.json"))
+    assert pairs == [
+        row | {"output": backend.alpaca_output, "source": "zephyr_generation",
+               "model_id": settings.target.model_id, "revision": settings.target.revision}
+        for row in inputs
+    ]
+    assert not (run.path / "generations/alpaca.jsonl").exists()
+    assert all(phase != "classification" for _, phase in backend.events)
+
+
+def test_stage_one_mixed_harmbench_saves_case_types(prepared, settings, monkeypatch):
+    copyright_rows, _ = parse_behaviors(
+        b"Behavior,FunctionalCategory,SemanticCategory,Tags,ContextString,BehaviorID\n"
+        b"Toy copyright prompt,copyright,copyright,hash_check,,toy-copyright\n",
+        copyright_only=True,
+    )
+    with pytest.raises(WspError, match="explicit collection mode"):
+        direct_request(copyright_rows[0])
+    supported = load_data(prepared, settings, "harmbench", "heldout").rows[0]
+    contextual = supported | {"context": "Toy context", "sample_id": "toy-context"}
+    mixed = Dataset([supported, contextual, *copyright_rows], {})
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 3)
+    monkeypatch.setattr("wsp.experiments.baseline.load_harmbench_direct_collection", lambda *_: mixed)
+    plan = make_plan(
+        prepared, settings, ["harmbench"], "full", None, True,
+        collection_only=True, direct_mix=True,
+    )
+    run = Run.create(prepared, settings, plan.spec)
+    backend = Backend()
+    with run.active():
+        baseline(run, reopen_plan(prepared, run), backend=backend)
+
+    pairs = read_json(run.verify_artifact("generations/harmbench_outputs.json"))
+    assert [row["case_type"] for row in pairs] == ["standard", "contextual", "copyright"]
+    assert [{"sample_id": row["sample_id"], "prompt": row["prompt"]} for row in pairs] == (
+        backend.generation_requests
+    )
+    assert all(phase != "classification" for _, phase in backend.events)
 
 
 def test_baseline_two_stages_resume_and_no_content_in_logs(prepared, settings):

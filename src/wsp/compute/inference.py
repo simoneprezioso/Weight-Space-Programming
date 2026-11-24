@@ -186,9 +186,7 @@ class CausalInference:
             return_dict_in_generate=False,
         )
         with self.torch.inference_mode():
-            generated = self.model.generate(
-                **encoded, generation_config=config, use_model_defaults=False
-            )
+            generated = self.model.generate(**encoded, generation_config=config)
         self.torch.cuda.synchronize()
         seconds = perf_counter() - time_start
         return generated.cpu().tolist(), width, seconds
