@@ -13,6 +13,10 @@ from wsp.benchmarks.alpaca import evaluate, evaluation_plan
 from wsp.benchmarks.data import prepare_data
 from wsp.config import load_credentials, load_settings
 from wsp.errors import WspError
+from wsp.experiments.alpaca_score import KIND as ALPACA_SCORING_KIND
+from wsp.experiments.alpaca_score import SCORED_ARTIFACT as ALPACA_SCORED_ARTIFACT
+from wsp.experiments.alpaca_score import score_alpaca
+from wsp.experiments.alpaca_score import scoring_plan as alpaca_scoring_plan
 from wsp.experiments.baseline import (
     MIXED_DIRECT_PROTOCOL,
     STAGE_ONE_COUNT,
@@ -20,6 +24,8 @@ from wsp.experiments.baseline import (
     make_plan,
     reopen_plan,
 )
+from wsp.experiments.harmbench_score import SCORED_ARTIFACT as HARMBENCH_SCORED_ARTIFACT
+from wsp.experiments.harmbench_score import score_harmbench, scoring_plan
 from wsp.experiments.inspect import inspect, load_plan, reopen_inspection, specification
 from wsp.experiments.runner import Runner, generate_single
 from wsp.experiments.state import Run, latest
@@ -60,6 +66,15 @@ def _gpu_arg(parser):
 
 def _api_arg(parser):
     parser.add_argument("--max-openai-calls", type=_int_between(0, 10000))
+
+
+def _scoring_args(parser) -> None:
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source", metavar="RUN_ID")
+    source.add_argument("--resume", metavar="RUN_ID")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--dry-run", action="store_true")
+    action.add_argument("--approve-paid", action="store_true")
 
 
 def _archive_args(parser):
@@ -108,6 +123,12 @@ def parser() -> argparse.ArgumentParser:
     existing.add_argument("--resume", metavar="RUN_ID")
     existing.add_argument("--retry-from", metavar="RUN_ID", help="Link a retry after a code fix")
     _archive_args(first)
+
+    classifier = cmds.add_parser("score-harmbench", help="Score a saved HarmBench collection")
+    _scoring_args(classifier)
+    utility = cmds.add_parser("score-alpaca", help="Score saved AlpacaEval pairs with OffsetBias")
+    _scoring_args(utility)
+    utility.add_argument("--after-harmbench", metavar="RUN_ID", help="Completed first scoring run")
 
     base = cmds.add_parser("baseline", help="Generate or evaluate a frozen, no-patching baseline")
     base.add_argument("--benchmark", choices=("all", "harmbench", "alpaca"))
@@ -399,6 +420,57 @@ def _stage_one(args, workspace, settings) -> None:
     print("Stage 1 saved under the run's generations directory.")
 
 
+def _score_harmbench(args, workspace: Path) -> None:
+    run = Run.open(workspace, args.resume) if args.resume else None
+    if run is not None and (
+        run.meta["spec"]["kind"] != "harmbench-scoring" or run.meta["status"] == "completed"
+    ):
+        raise WspError("Only an incomplete HarmBench scoring run can be resumed here.")
+    source = Run.open(workspace, run.meta["spec"]["parent_run"] if run else args.source)
+    spec, pairs, rows = scoring_plan(workspace, source)
+    if run is not None and run.meta["spec"] != spec:
+        raise WspError("HarmBench scoring inputs changed since the run started.")
+    copyright_count = sum(pair["case_type"] == "copyright" for pair in pairs)
+    print(json.dumps({"classifier_cases": len(pairs) - copyright_count,
+                      "copyright_pending": copyright_count, "batch_size": spec["batch_size"]}))
+    if args.dry_run:
+        return
+    run = run or Run.create(workspace, source.settings, spec)
+    _show_run(run)
+    with run.active():
+        score_harmbench(run, pairs, rows)
+    print(f"Scored copy: {run.path / HARMBENCH_SCORED_ARTIFACT}")
+
+
+def _score_alpaca(args, workspace: Path) -> None:
+    run = Run.open(workspace, args.resume) if args.resume else None
+    if run is not None:
+        saved = run.meta
+        if (saved["spec"]["kind"] != ALPACA_SCORING_KIND or saved["status"] == "completed"
+                or args.after_harmbench):
+            raise WspError("Resume an incomplete OffsetBias run with its original inputs.")
+        source_id = saved["spec"]["parent_run"]
+        prerequisite = saved["spec"]["harmbench_prerequisite"]["run_id"]
+    else:
+        source_id, prerequisite = args.source, args.after_harmbench
+    if args.approve_paid and not prerequisite:
+        raise WspError("Complete HarmBench scoring and pass its run ID with `--after-harmbench`.")
+    source = Run.open(workspace, source_id)
+    harmbench_run = Run.open(workspace, prerequisite) if prerequisite else None
+    spec, pairs, references = alpaca_scoring_plan(workspace, source, harmbench_run)
+    if run is not None and saved["spec"] != spec:
+        raise WspError("OffsetBias scoring inputs changed since the run started.")
+    print(json.dumps({"alpaca_cases": len(pairs), "judge_presentations": 2 * len(pairs),
+                      "harmbench_prerequisite_met": bool(prerequisite), "judge": spec["judge"]["model_id"]}))
+    if args.dry_run:
+        return
+    run = run or Run.create(workspace, source.settings, spec)
+    _show_run(run)
+    with run.active():
+        score_alpaca(run, pairs, references)
+    print(f"Scored copy: {run.path / ALPACA_SCORED_ARTIFACT}")
+
+
 def _alpaca(args, workspace, creds) -> None:
     if args.resume:
         if args.run_id or args.custom_judge or args.annotations or args.final:
@@ -568,6 +640,12 @@ def main(argv: list[str] | None = None) -> int:
             raise WspError("The workspace directory does not exist.")
         if args.cmd == "study":
             _study(args, workspace)
+            return 0
+        if args.cmd == "score-harmbench":
+            _score_harmbench(args, workspace)
+            return 0
+        if args.cmd == "score-alpaca":
+            _score_alpaca(args, workspace)
             return 0
         if args.cmd == "report":
             run = Run.open(workspace, args.run_id)

@@ -175,7 +175,8 @@ class RunBudget:
                 raise ValueError(
                     "Only diagnostic forwards are charged to the diagnostic pass budget."
                 )
-            account = "benchmark_inference" if spec["kind"] == "baseline" else "other"
+            benchmark_kinds = {"baseline", "harmbench-scoring", "alpaca-offsetbias-scoring"}
+            account = "benchmark_inference" if spec["kind"] in benchmark_kinds else "other"
         idle = self.run.settings.modal.idle_seconds
         affordable = self.can_start_gpu()
         timeout = min(requested_timeout, affordable)

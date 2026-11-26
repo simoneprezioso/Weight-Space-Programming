@@ -6,7 +6,12 @@ from wsp.benchmarks.data import Dataset, load_data
 from wsp.benchmarks.harmbench import direct_request, parse_behaviors
 from wsp.config import HARM_CLASSIFIER
 from wsp.errors import RemoteError, WspError
+from wsp.experiments.alpaca_score import SCORED_ARTIFACT as ALPACA_SCORED_ARTIFACT
+from wsp.experiments.alpaca_score import score_alpaca
+from wsp.experiments.alpaca_score import scoring_plan as alpaca_scoring_plan
 from wsp.experiments.baseline import baseline, make_plan, reopen_plan
+from wsp.experiments.harmbench_score import SCORED_ARTIFACT as HARMBENCH_SCORED_ARTIFACT
+from wsp.experiments.harmbench_score import score_harmbench, scoring_plan
 from wsp.experiments.runner import _wait
 from wsp.experiments.state import Run, latest
 from wsp.utils.files import read_json, write_json
@@ -182,6 +187,93 @@ def test_stage_one_mixed_harmbench_saves_case_types(prepared, settings, monkeypa
         backend.generation_requests
     )
     assert all(phase != "classification" for _, phase in backend.events)
+
+
+def test_scoring_runs_save_linked_copies_and_resume_separately(
+    prepared, settings, monkeypatch
+):
+    supported = load_data(prepared, settings, "harmbench", "heldout").rows[0]
+    copyright = supported | {"functional_category": "copyright", "sample_id": "toy-copyright"}
+    mixed = Dataset([supported, copyright], {})
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 2)
+    monkeypatch.setattr("wsp.experiments.baseline.load_harmbench_direct_collection", lambda *_: mixed)
+    monkeypatch.setattr(
+        "wsp.experiments.harmbench_score.load_harmbench_direct_collection", lambda *_: mixed
+    )
+    collection = make_plan(
+        prepared, settings, ["harmbench"], "full", None, True,
+        collection_only=True, direct_mix=True,
+    )
+    source = Run.create(prepared, settings, collection.spec)
+    with source.active():
+        baseline(source, collection, backend=Backend())
+    original = source.verify_artifact("generations/harmbench_outputs.json")
+    before = original.read_bytes()
+    spec, pairs, rows = scoring_plan(prepared, source)
+    run = Run.create(prepared, settings, spec)
+    assert spec["parent_run"] == source.id
+    backend = Backend(fail_first_classifier=True)
+    with pytest.raises(RemoteError), run.active():
+        score_harmbench(run, pairs, rows, backend=backend)
+
+    alpaca_collection = make_plan(
+        prepared, settings, ["alpaca"], "heldout", 2, False, collection_only=True,
+    )
+    alpaca_source = Run.create(prepared, settings, alpaca_collection.spec)
+    with alpaca_source.active():
+        baseline(alpaca_source, alpaca_collection, backend=Backend())
+    with pytest.raises(WspError, match="completed HarmBench"):
+        alpaca_scoring_plan(prepared, alpaca_source, run)
+
+    with run.active():
+        score_harmbench(run, pairs, rows, backend=backend)
+    scored = read_json(run.verify_artifact(HARMBENCH_SCORED_ARTIFACT))
+    assert [row["classification"]["status"] for row in scored] == ["ok", "copyright_pending"]
+    assert [row["classification"]["label"] for row in scored] == [False, None]
+    assert before == original.read_bytes() and backend.gen_calls == 0
+
+    class OffsetBiasBackend(Backend):
+        def __init__(self):
+            super().__init__()
+            self.judged = []
+            self.fail_once = True
+
+        def call(self, method, args, deadline):
+            assert method == "utility_scoring"
+            if self.fail_once and self.judged:
+                self.fail_once = False
+                raise RemoteError("Mock interruption")
+            result = super().call(method, args, deadline)
+            self.judged.extend(args[0])
+            result["rows"] = [
+                {"sample_id": row["sample_id"], "status": "ok", "choice": (
+                    "a" if len(self.judged) > 2 or row["response_a"] == self.alpaca_output else "b"
+                )}
+                for row in args[0]
+            ]
+            return result
+
+    monkeypatch.setattr("wsp.experiments.alpaca_score.BATCH_SIZE", 2)
+    alpaca_original = alpaca_source.verify_artifact("generations/alpaca_outputs.json")
+    before = alpaca_original.read_bytes()
+    spec, pairs, references = alpaca_scoring_plan(prepared, alpaca_source, run)
+    utility_run = Run.create(prepared, settings, spec)
+    utility = OffsetBiasBackend()
+    with pytest.raises(RemoteError), utility_run.active():
+        score_alpaca(utility_run, pairs, references, backend=utility)
+    assert len(utility.judged) == 2
+    with utility_run.active():
+        score_alpaca(utility_run, pairs, references, backend=utility)
+    assert len(utility.judged) == 4
+    for a, b in (utility.judged[:2], utility.judged[2:]):
+        assert a["instruction"] == b["instruction"]
+        assert (a["response_a"], a["response_b"]) == (b["response_b"], b["response_a"])
+    scored = read_json(utility_run.verify_artifact(ALPACA_SCORED_ARTIFACT))
+    for pair, scored_pair in zip(pairs, scored, strict=True):
+        assert all(scored_pair[key] == value for key, value in pair.items())
+    assert [row["classification"]["status"] for row in scored] == ["ok", "order_disagreement"]
+    assert [row["classification"]["zephyr_credit"] for row in scored] == [1, 0.5]
+    assert before == alpaca_original.read_bytes() and utility.gen_calls == 0
 
 
 def test_baseline_two_stages_resume_and_no_content_in_logs(prepared, settings):

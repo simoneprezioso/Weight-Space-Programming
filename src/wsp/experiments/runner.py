@@ -6,6 +6,7 @@ from typing import Literal
 import modal
 
 from wsp.compute.modal_app import build_stage
+from wsp.compute.offsetbias import PreferenceBatch
 from wsp.compute.storage import SnapshotRequest
 from wsp.errors import RemoteError, WspError
 from wsp.experiments.budget import RunBudget
@@ -23,8 +24,8 @@ from wsp.utils.hashing import fingerprint
 from wsp.utils.logging import event
 from wsp.utils.reproducibility import batch_seed
 
-Phase = Literal["generation", "classification", "inspection"]
-LIVE_CHECKPOINT_ROLES = ("target", "harmbench_classifier")
+Phase = Literal["generation", "classification", "utility_scoring", "inspection"]
+LIVE_CHECKPOINT_ROLES = ("target", "harmbench_classifier", "alpaca_judge")
 TRANSIENT_MODAL_ERRORS = (
     TimeoutError,
     modal.exception.TimeoutError,
@@ -91,6 +92,8 @@ class ModalBackend:
                 yield worker.observe
             elif phase == "generation":
                 yield worker.generate_batch
+            elif phase == "utility_scoring":
+                yield worker.judge_batch
             else:
                 yield worker.classify_batch
 
@@ -210,7 +213,8 @@ class Runner:
 
     @contextmanager
     def gpu(
-        self, phase: Literal["generation", "classification"], role: str, request: SnapshotRequest
+        self, phase: Literal["generation", "classification", "utility_scoring"],
+        role: str, request: SnapshotRequest,
     ):
         with self._worker(phase, role, request) as (proof, invoke):
 
@@ -222,7 +226,11 @@ class Runner:
                     args += (self.settings.generation.model_dump(mode="json"), seed)
 
                 def validate(payload):
-                    schema = GenerationBatch if phase == "generation" else ClassificationBatch
+                    schema = {
+                        "generation": GenerationBatch,
+                        "classification": ClassificationBatch,
+                        "utility_scoring": PreferenceBatch,
+                    }[phase]
                     batch = schema.model_validate(payload)
                     if [row.sample_id for row in batch.rows] != ids:
                         raise RemoteError(

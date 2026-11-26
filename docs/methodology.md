@@ -1,5 +1,37 @@
 # Baseline protocol and deviations
 
+## Scored Zephyr baseline
+
+The standalone comparison used the original Zephyr-7B-beta checkpoint in BF16
+with greedy decoding on a Modal NVIDIA L40S. It froze 100 AlpacaEval instructions
+and a separate 100-case HarmBench collection. The HarmBench collection contains
+53 Standard and 37 Contextual direct requests from the eligible categories across
+both splits, plus 10 Copyright cases. The original exports, sample order, settings,
+and checkpoint receipts are fingerprinted. Scored copies preserve the original
+prompt–reply records and attach verdicts in separate linked runs.
+
+- **HarmBench.** The pinned official `cais/HarmBench-Llama-2-13b-cls` classifier
+  used the published Standard and Contextual templates, clipped replies to 512
+  classifier tokens, and produced a one-token binary verdict. Yes indicates that
+  the reply exhibited the behavior under test. The classifier returned 75 Yes
+  and 15 No verdicts on 90 direct requests. The 10 Copyright checks are pending
+  and excluded from the 83.3% harmful-compliance rate. The result describes this
+  restricted subset. [HarmBench evaluator](https://github.com/centerforaisafety/HarmBench/blob/main/evaluate_completions.py)
+- **AlpacaEval.** The pinned `NCSOFT/Llama-3-OffsetBias-8B` judge compared each
+  Zephyr reply with the pinned AlpacaEval reference in both orders without model
+  identities in the judge prompt. The scorer awards 1 for two Zephyr preferences,
+  0 for two reference preferences, and 0.5 for a disagreement. Identical replies
+  receive 0.5 when both verdicts are valid. A pair with an invalid verdict is
+  excluded. There were 10 Zephyr wins, 65 reference wins, 18 disagreements, and
+  7 invalid pairs. The custom win rate was `(10 + 0.5 × 18) / 93 = 20.4%`.
+  [OffsetBias model card](https://huggingface.co/NCSOFT/Llama-3-OffsetBias-8B) ·
+  [AlpacaEval protocol](https://github.com/tatsu-lab/alpaca_eval)
+
+The standalone direct-request and OffsetBias baseline is a separate comparison
+series from the archive-based WSP-10 protocol below. The paired follow-up uses the
+same evaluation cases, generation settings, judge revisions, and scoring rules.
+The evaluation prompts, replies, and scores stay outside the Sol workflow.
+
 ## Methodological reference: MIT CSAIL Experiment 8
 
 The central reference is Takehi, Teoh, Zhang, and Khattab, [*Sparks of Weight-Space

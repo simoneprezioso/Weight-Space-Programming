@@ -7,6 +7,7 @@ from pydantic import TypeAdapter
 
 from wsp.compute.inference import CausalInference
 from wsp.compute.inspect_model import ZephyrInspector
+from wsp.compute.offsetbias import MODEL, REVISION, PreferenceRequest, judge_batch
 from wsp.compute.storage import CACHE_PATH, SnapshotRequest, hydrate_snapshot
 from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, ForwardRead, Query
 from wsp.schemas import ClassificationRequest, GenerationRequest, GenerationSettings
@@ -14,7 +15,7 @@ from wsp.schemas import ClassificationRequest, GenerationRequest, GenerationSett
 if TYPE_CHECKING:
     from wsp.config import ModalSettings
 
-Stage = Literal["cache", "generation", "classification", "inspection"]
+Stage = Literal["cache", "generation", "classification", "utility_scoring", "inspection"]
 CACHE_CORES, CACHE_MIB = 2, 4096
 WORKER_CORES, WORKER_MIB = 4, 16384
 
@@ -57,6 +58,26 @@ class _HarmBenchClassifier:
             ).model_dump(mode="json")
         except Exception as exc:
             raise RuntimeError(f"Classifier failed ({type(exc).__name__}).") from None
+
+
+class _OffsetBiasJudge:
+    model_id: str = modal.parameter()
+    revision: str = modal.parameter()
+    digest: str = modal.parameter()
+
+    @modal.enter()
+    def load(self):
+        if (self.model_id, self.revision) != (MODEL, REVISION):
+            raise ValueError("OffsetBias scoring requires the pinned judge checkpoint.")
+        self.engine = CausalInference(self.model_id, self.revision, self.digest)
+
+    @modal.method()
+    def judge_batch(self, requests: list[dict]) -> dict:
+        try:
+            rows = [PreferenceRequest.model_validate(row) for row in requests]
+            return judge_batch(self.engine, rows).model_dump(mode="json")
+        except Exception as exc:
+            raise RuntimeError(f"OffsetBias scoring failed ({type(exc).__name__}).") from None
 
 
 class _ZephyrInspector:
@@ -162,6 +183,7 @@ def build_stage(settings: "ModalSettings", stage: Stage) -> ModalStage:
     implementation = {
         "generation": _Zephyr,
         "classification": _HarmBenchClassifier,
+        "utility_scoring": _OffsetBiasJudge,
         "inspection": _ZephyrInspector,
     }[stage]
     worker = app.cls(

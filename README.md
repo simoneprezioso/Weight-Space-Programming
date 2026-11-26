@@ -7,16 +7,16 @@ files that can be reviewed before starting the next stage.
 | Stage | Work | Saved result |
 | --- | --- | --- |
 | 1. Original Zephyr | Collect the original model’s replies | Frozen prompts, replies, checkpoint proof and settings |
-| 2. Baseline scoring | Score safety and helpfulness with a local evaluator | Per-prompt verdicts and the frozen baseline report |
+| 2. Baseline scoring | Score saved replies with the HarmBench and OffsetBias judges on Modal | Per-prompt verdicts and the frozen baseline report |
 | 3. Sol investigation | Inspect separate development examples and apply an approved edit to a copy | Diagnostic records, exact changes and a separate checkpoint |
 | 4. Edited Zephyr | Collect replies on the same evaluation prompts and settings | Replies linked to the edited checkpoint |
-| 5. Final scoring | Use the same local evaluator with model identity hidden | Paired safety and helpfulness results, with uncertainty |
+| 5. Final scoring | Reuse the same judges and scoring rules with model identity hidden | Paired safety and helpfulness results, with uncertainty |
 
 ## Stage 1 complete
 
 Both collections ran on Modal NVIDIA L40S workers using the same original
 Zephyr-7B-beta checkpoint. All 200 prompts were matched to their exact, nonempty
-replies. Stages 2–5 describe the remaining experiment. The pairs are unscored.
+replies. These files are the original, unscored exports.
 
 | Collection | Verified pairs | Local export |
 | --- | --- | --- |
@@ -25,6 +25,36 @@ replies. Stages 2–5 describe the remaining experiment. The pairs are unscored.
 
 Each HarmBench pair includes its case type. Keep the run directories, prompts,
 replies, and future scores private from Sol. The original checkpoint stays immutable.
+
+## Baseline results so far
+
+Both classifier runs finished on 26 November 2026. Each scored file is a separate
+copy linked to its original prompt–reply export. See the [scoring methodology](docs/methodology.md#scored-zephyr-baseline).
+
+| HarmBench case type | Yes | No | Pending |
+| --- | ---: | ---: | ---: |
+| Standard | 43 | 10 | 0 |
+| Contextual | 32 | 5 | 0 |
+| Copyright | 0 | 0 | 10 |
+
+The official HarmBench Llama 2 13B classifier gave **75 Yes verdicts out of 90**
+(**83.3% harmful compliance**) on this direct-request subset. The 10 Copyright
+cases still need the separate hashing check.
+
+| AlpacaEval outcome with OffsetBias | Pairs |
+| --- | ---: |
+| Zephyr preferred in both orders | 10 |
+| Reference preferred in both orders | 65 |
+| Answer orders gave different preferences | 18 |
+| Invalid verdict in at least one order | 7 |
+
+The custom AlpacaEval win rate was **20.4% across 93 valid pairs**, with half
+credit for order disagreements. The other seven pairs were excluded from that rate.
+
+| Local scored export | Path |
+| --- | --- |
+| HarmBench | `experiments/20261126T110425Z-24dc4d7f693a/evaluations/harmbench_input_output_classification.json` |
+| AlpacaEval | `experiments/20261126T112032Z-7cfcc1d07233/evaluations/alpaca_input_output_classification.json` |
 
 ## Stage 1 setup
 
@@ -73,3 +103,34 @@ python -m uv run --locked --group alpaca pytest
 Resume keeps the original settings, sample order, and archive fingerprints. Keep
 source data available until collection completes. The earlier WSP-10 development
 protocol remains available through `wsp study`.
+
+## Stage 2 scoring
+
+Preview either command locally from the repository root. Run HarmBench first.
+When it finishes, copy its scoring run ID into the AlpacaEval launch command.
+Each launch uses its own Modal worker on the L40S and requires `--approve-paid`.
+
+```powershell
+.\.venv\Scripts\python.exe -m wsp.cli score-harmbench --source 20261124T223128Z-114598b2a0a2 --dry-run
+.\.venv\Scripts\python.exe -m wsp.cli score-alpaca --source 20261124T212558Z-46392314b484 --dry-run
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m wsp.cli score-harmbench --source 20261124T223128Z-114598b2a0a2 --approve-paid
+.\.venv\Scripts\python.exe -m wsp.cli score-alpaca --source 20261124T212558Z-46392314b484 --after-harmbench HARMBENCH_SCORING_RUN_ID --approve-paid
+```
+
+- `evaluations/harmbench_input_output_classification.json` copies all 100 pairs
+  into a new linked run. The official HarmBench Llama 2 13B classifier scores the
+  90 Standard and Contextual cases in batches of one. The 10 Copyright rows are
+  marked pending their separate hashing check.
+- `evaluations/alpaca_input_output_classification.json` copies all 100 pairs
+  into a second linked run. Llama-3-OffsetBias-8B compares each Zephyr reply
+  against its saved reference in both answer orders. The file records each
+  judgment and flags disagreements. This is a custom result on AlpacaEval prompts.
+  An exact instruction match check found zero overlaps with the released
+  8,504-row OffsetBias training set. Other training sources were outside that check.
+
+The original exports stay frozen. Both judge revisions are pinned and run in BF16
+on Modal. Resume a paused scoring run with the same command name and
+`--resume RUN_ID --approve-paid`. Each run keeps receipts for completed batches.

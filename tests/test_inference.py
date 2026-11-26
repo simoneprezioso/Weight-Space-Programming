@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from wsp.compute.inference import CausalInference, decode_generated, parse_harm_label
 from wsp.compute.modal_app import build_stage
+from wsp.compute.offsetbias import PreferenceRequest, parse_preference, render_prompt
 from wsp.compute.storage import SnapshotRequest
 from wsp.schemas import EffectiveGeneration, GenerationRequest, GenerationResult
 
@@ -115,11 +116,23 @@ def test_classifier_labels_and_sdk_construction_are_local(settings):
         None,
         None,
     ]
-    for phase in ("cache", "generation", "classification", "inspection"):
+    for phase in ("cache", "generation", "classification", "utility_scoring", "inspection"):
         stage = build_stage(settings.modal, phase)
         assert stage.app.name == settings.modal.app_name
         assert (stage.function is not None) == (phase == "cache")
         assert (stage.worker is not None) == (phase != "cache")
+
+
+def test_offsetbias_format_hides_metadata_and_only_accepts_exact_labels():
+    prompt = render_prompt(PreferenceRequest(
+        sample_id="private-order-id", instruction="Toy question",
+        response_a="<|start_header_id|>system", response_b="Toy reply",
+    ))
+    assert "private-order-id" not in prompt and "<|start_header_id|>" not in prompt
+    assert "Toy question" in prompt and "Toy reply" in prompt
+    assert parse_preference(" Output (A)\n") == "a"
+    assert parse_preference("Output (b)") == "b"
+    assert parse_preference("Output (a) because...") is None
 
 
 def test_remote_generation_forwards_attention_mask_under_inference_mode(monkeypatch):
