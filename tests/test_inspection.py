@@ -1,15 +1,19 @@
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from wsp.agent.researcher import observation_for, open_analysis
 from wsp.cli import main
+from wsp.compute import modal_app
 from wsp.compute.inspect_model import prepare_probes
 from wsp.errors import BudgetExceeded, RemoteError, WspError
 from wsp.experiments.baseline import baseline, make_plan
 from wsp.experiments.budget import RunBudget
 from wsp.experiments.inspect import inspect, read_receipt, reopen_inspection, specification
+from wsp.experiments.runner import ModalBackend
 from wsp.experiments.state import Run
 from wsp.inspection import (
     PROBE_FINGERPRINT,
@@ -18,6 +22,7 @@ from wsp.inspection import (
     InspectionPlan,
     InspectionReceipt,
 )
+from wsp.schemas import Checkpoint
 from wsp.utils.files import read_json, read_jsonl
 from wsp.utils.hashing import fingerprint
 
@@ -122,7 +127,109 @@ def test_probe_prefix_uses_chat_template_and_unpadded_positions():
         prepare_probes(Tokenizer(), query.model_copy(update={"positions": (-3,)}))
 
 
-def _backend(fail_once=False, wrong_proof=False):
+@pytest.mark.parametrize(
+    ("phase", "method"),
+    [
+        ("inspection", "observe"),
+        ("generation", "generate_batch"),
+        ("classification", "classify_batch"),
+        ("utility_scoring", "judge_batch"),
+    ],
+)
+def test_modal_worker_scopes_admissions_to_inspection(
+    tmp_path, settings, monkeypatch, phase, method
+):
+    environment = "wsp-test"
+    modal_settings = settings.modal.model_copy(update={"environment": environment})
+    proof = Checkpoint(
+        model_id=settings.target.model_id,
+        revision=settings.target.revision,
+        fingerprint="1" * 64,
+        files=[{"name": "model.safetensors", "size": 1, "sha256": "2" * 64}],
+    )
+    lifecycle = []
+
+    @contextmanager
+    def admissions(*, environment_name):
+        assert environment_name == environment
+        lifecycle.append("dict opened")
+        try:
+            yield SimpleNamespace(object_id="di-test-admissions")
+        finally:
+            lifecycle.append("dict closed")
+
+    @contextmanager
+    def app_run(*, environment_name):
+        assert environment_name == environment
+        lifecycle.append("app opened")
+        try:
+            yield
+        finally:
+            lifecycle.append("app closed")
+
+    def worker(**params):
+        expected = {
+            "model_id": proof.model_id,
+            "revision": proof.revision,
+            "digest": proof.fingerprint,
+        }
+        if phase == "inspection":
+            expected["admission_dict_id"] = "di-test-admissions"
+        assert params == expected
+        return SimpleNamespace(**{method: method})
+
+    stage = SimpleNamespace(app=SimpleNamespace(run=app_run, app_id="ap-test"), worker=worker)
+    monkeypatch.setattr(modal_app.modal.Dict, "ephemeral", admissions)
+    monkeypatch.setattr("wsp.experiments.runner.build_stage", lambda *_: stage)
+    with ModalBackend(modal_settings, tmp_path / "events.jsonl").worker(phase, proof) as actual:
+        assert actual == method
+    expected = ["app opened", "app closed"]
+    if phase == "inspection":
+        expected = ["dict opened", *expected, "dict closed"]
+    assert lifecycle == expected
+
+
+@pytest.mark.filterwarnings("ignore:.*executing locally.*")
+def test_modal_inspector_rejects_replayed_forward_across_instances(settings, monkeypatch):
+    keys, observations = set(), []
+
+    def put(key, value, *, skip_if_exists):
+        assert value is True and skip_if_exists is True
+        if key in keys:
+            return False
+        keys.add(key)
+        return True
+
+    def from_id(dict_id):
+        assert dict_id == "di-test-admissions"
+        return SimpleNamespace(put=put)
+
+    def observe(query, seed):
+        observations.append((query.kind, seed))
+        return SimpleNamespace(model_dump=lambda **_: {})
+
+    monkeypatch.setattr(modal_app.modal.Dict, "from_id", from_id)
+    monkeypatch.setattr(modal_app, "CausalInference", lambda *_: None)
+    monkeypatch.setattr(modal_app, "ZephyrInspector", lambda *_: SimpleNamespace(observe=observe))
+    cls = modal_app.build_stage(settings.modal, "inspection").worker
+    params = {
+        "model_id": settings.target.model_id,
+        "revision": settings.target.revision,
+        "digest": "1" * 64,
+        "admission_dict_id": "di-test-admissions",
+    }
+    first, restarted = cls(**params), cls(**params)
+    request = {"kind": "forward", "probes": ["neutral"]}
+    first_id, second_id = "a" * 32, "b" * 32
+    assert first.observe.local(request, 7, first_id) == {"reservation_id": first_id}
+    with pytest.raises(RuntimeError, match="Inspection failed"):
+        restarted.observe.local(request, 7, first_id)
+    assert restarted.observe.local(request, 7, second_id) == {"reservation_id": second_id}
+    assert restarted.observe.local({"kind": "catalog"}, 7, first_id) == {"reservation_id": first_id}
+    assert observations == [("forward", 7), ("forward", 7), ("catalog", 7)]
+
+
+def _backend(fail_once=False, wrong_proof=False, ledger_path=None, wrong_reservation=False):
     from test_baseline import Backend
 
     class InspectionBackend(Backend):
@@ -130,7 +237,12 @@ def _backend(fail_once=False, wrong_proof=False):
 
         def call(self, method, args, deadline):
             assert method == "inspection"
-            data, seed = args
+            data, _seed, reservation_id = args
+            if ledger_path is not None:
+                reservation = read_jsonl(ledger_path)[-1]
+                assert reservation["event"] == "start"
+                assert reservation["operation"] == reservation_id
+                assert reservation["forward_passes"] == int(data["kind"] == "forward")
             self.events.append(("query", data["kind"]))
             kind = data["kind"]
             if kind == "forward" and self.first_forward:
@@ -174,12 +286,24 @@ def _backend(fail_once=False, wrong_proof=False):
                     "kind": kind,
                     "probes": [
                         {
-                            "probe": data["probes"][0],
+                            "probe": probe,
                             "input_token_ids": [2, 3],
                             "distributions": [dist],
-                            "activations": [],
+                            "activations": [
+                                {
+                                    "layer": layer,
+                                    "position": dist["position"],
+                                    "site": site,
+                                    "stats": stats,
+                                    "channel_start": data["activation_start"],
+                                    "channels": [0.5],
+                                }
+                                for layer in data["layers"]
+                                for site in ("residual_out", "mlp_write", "attention_write")
+                            ],
                             "attention": [],
                         }
+                        for probe in data["probes"]
                     ],
                 }
             return {
@@ -191,6 +315,7 @@ def _backend(fail_once=False, wrong_proof=False):
                 "query_sha256": fingerprint(data),
                 "probe_fingerprint": PROBE_FINGERPRINT,
                 "passes": int(kind == "forward"),
+                "reservation_id": "0" * 32 if wrong_reservation else reservation_id,
                 "evidence": evidence,
                 "runtime": {
                     "instance_id": "mock",
@@ -223,7 +348,7 @@ def test_resume_keeps_failed_forward_charged_and_does_not_replay_it(tmp_path, se
         }
     )
     run = Run.create(tmp_path, settings, specification(settings, plan, 10))
-    backend = _backend(fail_once=True)
+    backend = _backend(fail_once=True, ledger_path=run.path / "logs/gpu.jsonl")
     with pytest.raises(RemoteError), run.active():
         inspect(run, plan, backend)
     assert run.meta["status"] == "paused"
@@ -249,14 +374,20 @@ def test_resume_keeps_failed_forward_charged_and_does_not_replay_it(tmp_path, se
     assert costs["benchmark_inference"]["estimated_gpu_only_usd"] == 0
     assert costs["diagnostic"]["estimated_gpu_only_usd"] > 0
     ledger = read_jsonl(run.verify_artifact("logs/gpu.jsonl"))
-    assert [r["step"] for r in ledger if r["event"] == "start"] == [1, 2, 3]
+    starts = {row["step"]: row["operation"] for row in ledger if row["event"] == "start"}
+    assert list(starts) == [1, 2, 3]
+    assert read_receipt(run, 3, plan.steps[2], finalized=True).reservation_id == starts[3]
 
 
-def test_bad_checkpoint_receipt_is_rejected_even_for_read_only_work(tmp_path, settings):
+@pytest.mark.parametrize(
+    ("problem", "options"),
+    [("checkpoint", {"wrong_proof": True}), ("reservation", {"wrong_reservation": True})],
+)
+def test_bad_inspection_receipt_is_rejected(tmp_path, settings, problem, options):
     plan = InspectionPlan.model_validate({"steps": [{"kind": "forward", "probes": ["neutral"]}]})
     run = Run.create(tmp_path, settings, specification(settings, plan, 10))
-    with pytest.raises(RemoteError, match="checkpoint"), run.active():
-        inspect(run, plan, _backend(wrong_proof=True))
+    with pytest.raises(RemoteError, match=problem), run.active():
+        inspect(run, plan, _backend(**options))
     assert not list((run.path / "evaluations").iterdir())
 
 

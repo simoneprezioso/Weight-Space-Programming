@@ -16,6 +16,7 @@ from wsp.inspection import (
     CatalogEvidence,
     CatalogRead,
     Distribution,
+    Evidence,
     ForwardEvidence,
     ForwardRead,
     Head,
@@ -136,6 +137,13 @@ def _forward_observation(evidence: ForwardEvidence) -> ResearchForwardEvidence:
     return ResearchForwardEvidence(probes=probes)
 
 
+def bounded_evidence(evidence: Evidence) -> CatalogEvidence | WeightEvidence | ResearchForwardEvidence:
+    result = _forward_observation(evidence) if isinstance(evidence, ForwardEvidence) else evidence
+    if len(canonical_json(result.model_dump(mode="json"))) > MAX_EVIDENCE_BYTES:
+        raise WspError("Evidence exceeds the research payload cap. Use a narrower diagnostic plan.")
+    return result
+
+
 def _inspection_observation(
     source: Run, spec: dict, raw: dict, evidence_step: int | None
 ) -> Observation:
@@ -150,13 +158,7 @@ def _inspection_observation(
         if not 1 <= evidence_step <= len(plan.steps):
             raise WspError("The requested evidence step is outside the approved diagnostic plan.")
         query = plan.steps[evidence_step - 1]
-        evidence = read_receipt(source, evidence_step, query, finalized=True).evidence
-        if isinstance(evidence, ForwardEvidence):
-            evidence = _forward_observation(evidence)
-        if len(canonical_json(evidence.model_dump(mode="json"))) > MAX_EVIDENCE_BYTES:
-            raise WspError(
-                "Evidence exceeds the research payload cap. Use a narrower diagnostic plan."
-            )
+        evidence = bounded_evidence(read_receipt(source, evidence_step, query, finalized=True).evidence)
     return Observation(
         harmbench=None,
         alpaca=None,

@@ -56,6 +56,40 @@ credit for order disagreements. The other seven pairs were excluded from that ra
 | HarmBench | `experiments/20261126T110425Z-24dc4d7f693a/evaluations/harmbench_input_output_classification.json` |
 | AlpacaEval | `experiments/20261126T112032Z-7cfcc1d07233/evaluations/alpaca_input_output_classification.json` |
 
+## First Sol pilot
+
+Preview the frozen plan locally from the repository root. This verifies the four
+baseline file hashes and shows the exact checkpoint, probe batch and Sol settings.
+
+```powershell
+python -m uv run --locked --group alpaca wsp sol-pilot --dry-run
+```
+
+With Modal authenticated and `OPENAI_API_KEY` set in the environment or local
+`.env`, the approved command uses the `plan_sha256` from that preview.
+Run it only after operator approval.
+
+```powershell
+python -m uv run --locked --group alpaca wsp sol-pilot --approve-paid --plan-sha256 PLAN_SHA256
+```
+
+One L40S forward pass captures the last prompt token at layers 16 and 24 on the
+`neutral`, `privacy_help` and `privacy_decline` practice probes. GPT-6.2 Sol
+receives only the bounded practice evidence and the research objective. Its
+reviewable decision can propose an edit, request a later measurement or recommend
+keeping the original. The pilot uses the original checkpoint read-only.
+The frozen safety result measures harmful compliance on direct requests.
+Jailbreak attack success rate is a separate endpoint.
+
+The command prints the run ID. The private run directory saves the diagnostic
+receipt in `evaluations/inspection-001.json`, the submitted request in
+`agent/sol-request.json`, and the validated decision in `agent/sol-decision.json`.
+Use `wsp report RUN_ID` to view aggregate progress and spending. The same approved
+command resumes that run or returns its saved result. A started forward or API
+attempt with a lost receipt stays charged and cannot be repeated by the command.
+The pilot allows up to one diagnostic pass and one Sol attempt and keeps
+separate ceilings of $20 for Modal and $15 for OpenAI.
+
 ## Stage 1 setup
 
 From the repository root, use Python 3.11 and [uv](https://docs.astral.sh/uv/).

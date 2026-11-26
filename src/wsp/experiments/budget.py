@@ -5,9 +5,9 @@ from time import monotonic
 from uuid import uuid4
 
 from wsp.compute.modal_app import CACHE_CORES, CACHE_MIB, WORKER_CORES, WORKER_MIB
-from wsp.config import TokenRates
+from wsp.config import ModalSettings, TokenRates
 from wsp.errors import BudgetExceeded, WspError
-from wsp.experiments.spend import StudySpend
+from wsp.experiments.spend import SOL_PILOT_KIND, SpendLimits, StudySpend
 from wsp.experiments.state import Run
 from wsp.inspection import PASS_BUDGETS
 from wsp.utils.files import read_jsonl
@@ -47,6 +47,17 @@ def api_reservation(rates: TokenRates | None, payload: dict | None) -> float:
         input_ceiling * max(2.5 * rates.input, rates.cached_input, rates.cache_write or 0)
         + ceiling * rates.output
     ) / 1_000_000
+
+
+def modal_rate(settings: ModalSettings, limits: SpendLimits, *, gpu: bool) -> float:
+    cores, mib = (WORKER_CORES, WORKER_MIB) if gpu else (CACHE_CORES, CACHE_MIB)
+    rate = limits.modal_cpu_core_per_second * cores + limits.modal_gib_per_second * mib / 1024
+    if gpu:
+        gpu_rate = settings.usd_per_gpu_second.get(settings.gpu)
+        if not gpu_rate:
+            raise WspError("Missing GPU list price for the paid study.")
+        rate += gpu_rate
+    return rate
 
 
 @dataclass(frozen=True)
@@ -120,16 +131,7 @@ class RunBudget:
         return remaining
 
     def _modal_rate(self, *, gpu: bool) -> float:
-        limits = self.study.limits
-        cores, mib = (WORKER_CORES, WORKER_MIB) if gpu else (CACHE_CORES, CACHE_MIB)
-        rate = limits.modal_cpu_core_per_second * cores + limits.modal_gib_per_second * mib / 1024
-        if gpu:
-            gpu_config = self.run.settings.modal
-            gpu_rate = gpu_config.usd_per_gpu_second.get(gpu_config.gpu)
-            if not gpu_rate:
-                raise WspError("Missing GPU list price for the paid study.")
-            rate += gpu_rate
-        return rate
+        return modal_rate(self.run.settings.modal, self.study.limits, gpu=gpu)
 
     @contextmanager
     def modal_overhead(self, workload: str, timeout: int):
@@ -160,7 +162,7 @@ class RunBudget:
         if phase == "inspection":
             cap = spec.get("pass_budget")
             if (
-                spec["kind"] != "inspection"
+                spec["kind"] not in {"inspection", SOL_PILOT_KIND}
                 or cap not in PASS_BUDGETS
                 or forward_passes not in (0, 1)
             ):
@@ -210,7 +212,9 @@ class RunBudget:
         )
         return reservation
 
-    def finish_gpu(self, reservation: Reservation, *, outcome: str) -> None:
+    def finish_gpu(
+        self, reservation: Reservation, *, outcome: str, receipt_sha256: str | None = None,
+    ) -> None:
         elapsed = monotonic() - reservation.start
         # Include scheduling and cancellation latency and allow for each call's
         # idle tail. If the process died, its original reservation remains charged.
@@ -221,6 +225,7 @@ class RunBudget:
             outcome=outcome,
             wall_seconds=elapsed,
             guard_seconds=elapsed + reservation.idle,
+            **({"receipt_sha256": receipt_sha256} if receipt_sha256 is not None else {}),
         )
         if reservation.study_charge:
             estimate = reservation.study_rate * (elapsed + reservation.idle)

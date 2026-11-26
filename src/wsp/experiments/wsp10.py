@@ -182,6 +182,8 @@ def create_study(
 
 
 def describe_study(study: Run) -> dict:
+    if study.meta["spec"]["kind"] != "wsp10-study":
+        raise WspError("This command requires a WSP-10 study.")
     report = StudySpend(study).report()
     stages = report["stages"]
     workspace = study.path.parent.parent
@@ -432,6 +434,8 @@ def run_stage(
 
 @contextmanager
 def _stage_lock(study: Run):
+    if study.meta["spec"]["kind"] != "wsp10-study":
+        raise WspError("This command requires a WSP-10 study.")
     ledger = StudySpend(study)
     if study.meta["source_sha256"] != source_fingerprint(PROJECT_ROOT):
         raise WspError("The study code or lockfile changed; resume with the frozen checkout.")

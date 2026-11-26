@@ -15,6 +15,7 @@ from wsp.utils.hashing import fingerprint
 from wsp.utils.reproducibility import utc_now
 
 MICROS = Decimal(1_000_000)
+SOL_PILOT_KIND = "sol-pilot"
 Provider = Literal["openai", "modal"]
 
 
@@ -39,8 +40,8 @@ class StudySpend:
     def __init__(self, study: Run):
         self.study = study
         meta = study.meta
-        if meta["spec"]["kind"] != "wsp10-study":
-            raise WspError("The linked budget owner is not a WSP-10 study.")
+        if meta["spec"]["kind"] not in {"wsp10-study", SOL_PILOT_KIND}:
+            raise WspError("The linked budget owner is not a registered study or Sol pilot.")
         self.limits = SpendLimits.model_validate(meta["spec"]["spend_limits"])
         if self.limits.modal_unmetered_usd >= self.limits.modal_usd:
             raise WspError("Modal overhead must leave a positive budget for metered work.")
@@ -48,8 +49,10 @@ class StudySpend:
 
     @classmethod
     def for_run(cls, run: Run) -> "StudySpend | None":
-        key = run.meta.get("study_id")
-        return cls(Run.open(run.path.parent.parent, key)) if key else None
+        meta = run.meta
+        if key := meta.get("study_id"):
+            return cls(Run.open(run.path.parent.parent, key))
+        return cls(run) if meta["spec"]["kind"] == SOL_PILOT_KIND else None
 
     def initialize(self) -> None:
         # Exclusive creation; a missing ledger for an existing study is an error, not a reset.
@@ -131,6 +134,16 @@ class StudySpend:
                     (child,),
                 )
             }
+
+    def metered_diagnostic_charge(self, child: str, step: int) -> str | None:
+        with self._db() as db:
+            self._verify(db)
+            row = db.execute(
+                "SELECT id FROM charges WHERE child=? AND step=? "
+                "AND workload='agent_inference' AND state='metered'",
+                (child, step),
+            ).fetchone()
+            return row[0] if row else None
 
     def ensure_count(self, workload: str) -> None:
         with self._db() as db:

@@ -28,6 +28,7 @@ from wsp.experiments.harmbench_score import SCORED_ARTIFACT as HARMBENCH_SCORED_
 from wsp.experiments.harmbench_score import score_harmbench, scoring_plan
 from wsp.experiments.inspect import inspect, load_plan, reopen_inspection, specification
 from wsp.experiments.runner import Runner, generate_single
+from wsp.experiments.sol_pilot import pilot_plan, pilot_preview, run_pilot
 from wsp.experiments.state import Run, latest
 from wsp.experiments.wsp10 import (
     DEFAULT_MANIFEST,
@@ -191,6 +192,12 @@ def parser() -> argparse.ArgumentParser:
         metavar="RUN_ID",
         help="Add matching development benchmark aggregates to an inspection analysis",
     )
+
+    pilot = cmds.add_parser("sol-pilot", help="Prepare or execute the first read-only Sol pilot")
+    action = pilot.add_mutually_exclusive_group(required=True)
+    action.add_argument("--dry-run", action="store_true", help="Validate the frozen plan locally")
+    action.add_argument("--approve-paid", action="store_true", help="Authorize the frozen pilot")
+    pilot.add_argument("--plan-sha256", help="Approval digest from the current dry run")
 
     study = cmds.add_parser("study", help="Plan, run or resume the budgeted WSP-10 study")
     actions = study.add_subparsers(dest="study_cmd", required=True)
@@ -574,6 +581,24 @@ def _agent(args, workspace, settings, creds) -> None:
     print(f"Analysis saved to {run.path / 'agent/analysis.json'}")
 
 
+def _sol_pilot(args, workspace: Path, settings, creds) -> None:
+    if args.dry_run:
+        if args.plan_sha256 is not None:
+            raise WspError("Use `--plan-sha256` with `--approve-paid`.")
+        frozen, spec = pilot_plan(workspace, settings)
+        result = pilot_preview(frozen, spec)
+    else:
+        result = run_pilot(
+            workspace,
+            settings,
+            creds,
+            approved=args.approve_paid,
+            plan_sha256=args.plan_sha256,
+            notify=lambda message: print(message, flush=True),
+        )
+    print(json.dumps(result, indent=2))
+
+
 def _study(args, workspace: Path) -> None:
     if args.study_cmd == "launch":
         if not args.approve_paid:
@@ -678,6 +703,8 @@ def main(argv: list[str] | None = None) -> int:
             _inspect(args, workspace, settings)
         elif args.cmd == "agent":
             _agent(args, workspace, settings, creds)
+        elif args.cmd == "sol-pilot":
+            _sol_pilot(args, workspace, settings, creds)
         return 0
     except WspError as exc:
         print(f"wsp: {exc}", file=sys.stderr)

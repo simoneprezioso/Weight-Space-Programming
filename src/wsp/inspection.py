@@ -22,6 +22,7 @@ from wsp.utils.hashing import fingerprint
 PROTOCOL = "zephyr-read-only-v1"
 PASS_BUDGETS = (10, 25, 50)
 PassBudget = Literal[10, 25, 50]
+ReservationId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 ZEPHYR = "HuggingFaceH4/zephyr-7b-beta"
 ZEPHYR_REVISION = "892b3d7a7b1cf10c7a701c60881cd93df615734c"
 MAX_SEQUENCE = 128
@@ -248,6 +249,9 @@ class InspectionReceipt(Schema):
     query_sha256: Digest
     probe_fingerprint: Digest
     passes: Literal[0, 1]
+    reservation_id: ReservationId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence: Evidence
     runtime: Runtime
 

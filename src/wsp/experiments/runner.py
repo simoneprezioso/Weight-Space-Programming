@@ -81,13 +81,19 @@ class ModalBackend:
     @contextmanager
     def worker(self, phase: Phase, proof: Checkpoint):
         deployment = build_stage(self.settings, phase)
-        with deployment.app.run(environment_name=self.settings.environment):
+        with ExitStack() as stack:
+            environment = self.settings.environment
+            params = {
+                "model_id": proof.model_id,
+                "revision": proof.revision,
+                "digest": proof.fingerprint,
+            }
+            if phase == "inspection":
+                admissions = stack.enter_context(modal.Dict.ephemeral(environment_name=environment))
+                params["admission_dict_id"] = admissions.object_id
+            stack.enter_context(deployment.app.run(environment_name=environment))
             event(self.log_path, "modal_app", phase=phase, app_id=deployment.app.app_id)
-            worker = deployment.worker(
-                model_id=proof.model_id,
-                revision=proof.revision,
-                digest=proof.fingerprint,
-            )
+            worker = deployment.worker(**params)
             if phase == "inspection":
                 yield worker.observe
             elif phase == "generation":
@@ -187,9 +193,19 @@ class Runner:
                     first = False
                     res = self.budget.begin_gpu(phase, timeout, forward_passes=passes, step=step)
                     outcome = "failed"
+                    receipt_digest = None
                     try:
+                        if phase == "inspection":
+                            args += (res.id,)
                         receipt = validate(self.backend.call(method, args, res.start + res.timeout))
+                        if phase == "inspection" and receipt.reservation_id != res.id:
+                            raise RemoteError(
+                                "Inspection receipt did not match the diagnostic reservation.",
+                                retryable=False,
+                            )
                         self._record_runtime(phase, receipt.runtime)
+                        if phase == "inspection":
+                            receipt_digest = fingerprint(receipt.model_dump(mode="json"))
                         outcome = "ok"
                         return receipt
                     except (RemoteError, WspError):
@@ -200,7 +216,7 @@ class Runner:
                             retryable=isinstance(exc, TRANSIENT_MODAL_ERRORS),
                         ) from None
                     finally:
-                        self.budget.finish_gpu(res, outcome=outcome)
+                        self.budget.finish_gpu(res, outcome=outcome, receipt_sha256=receipt_digest)
 
                 yield proof, invoke
         except (WspError, KeyboardInterrupt):

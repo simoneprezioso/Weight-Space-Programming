@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 from wsp.config import OpenAISettings, TokenRates
 from wsp.errors import WspError
 from wsp.experiments.budget import RunBudget, token_cost
+from wsp.utils.hashing import fingerprint
 
 T = TypeVar("T", bound=BaseModel)
 STANDARD_TIER = "default"
@@ -126,7 +127,15 @@ class OpenAITransport:
             return response
         raise AssertionError("Configuration requires at least one attempt.")
 
-    def structured(self, schema: type[T], system: str, observation: str, *, purpose: str) -> T:
+    def structured(
+        self,
+        schema: type[T],
+        system: str,
+        observation: str,
+        *,
+        purpose: str,
+        retain_payload: Callable[[dict], None] | None = None,
+    ) -> T:
         config = self.settings
         args = {
             "model": config.model,
@@ -150,11 +159,14 @@ class OpenAITransport:
             args["reasoning"] = {"effort": config.reasoning_effort}
         if self.budget.study:
             args["prompt_cache_options"] = NO_PROMPT_CACHE
+        if retain_payload is not None:
+            retain_payload(args)
         response = self.request(
             purpose,
             config.model,
             lambda: self.client.responses.create(**args),
             config.usd_per_million,
+            audit={"payload_sha256": fingerprint(args)} if retain_payload is not None else None,
             payload=args,
         )
         if response.status != "completed":

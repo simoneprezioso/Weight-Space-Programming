@@ -9,7 +9,7 @@ from wsp.compute.inference import CausalInference
 from wsp.compute.inspect_model import ZephyrInspector
 from wsp.compute.offsetbias import MODEL, REVISION, PreferenceRequest, judge_batch
 from wsp.compute.storage import CACHE_PATH, SnapshotRequest, hydrate_snapshot
-from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, ForwardRead, Query
+from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, ForwardRead, Query, ReservationId
 from wsp.schemas import ClassificationRequest, GenerationRequest, GenerationSettings
 
 if TYPE_CHECKING:
@@ -100,13 +100,15 @@ class _ZephyrInspector:
     def observe(self, request: dict, seed: int, reservation_id: str) -> dict:
         try:
             query = TypeAdapter(Query).validate_python(request)
+            reservation_id = TypeAdapter(ReservationId).validate_python(reservation_id)
             # Modal can replay a preempted input even with retries=0. The ledger's
             # reservation ID admits at most one forward, including on a new container.
             if isinstance(query, ForwardRead) and not self.admissions.put(
                 reservation_id, True, skip_if_exists=True
             ):
                 raise RuntimeError("This diagnostic forward was already admitted.")
-            return self.inspector.observe(query, seed).model_dump(mode="json")
+            receipt = self.inspector.observe(query, seed).model_dump(mode="json")
+            return receipt | {"reservation_id": reservation_id}
         except Exception as exc:
             raise RuntimeError(f"Inspection failed ({type(exc).__name__}).") from None
 
