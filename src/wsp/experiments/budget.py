@@ -7,7 +7,7 @@ from uuid import uuid4
 from wsp.compute.modal_app import CACHE_CORES, CACHE_MIB, WORKER_CORES, WORKER_MIB
 from wsp.config import ModalSettings, TokenRates
 from wsp.errors import BudgetExceeded, WspError
-from wsp.experiments.spend import SOL_PILOT_KIND, SpendLimits, StudySpend
+from wsp.experiments.spend import STANDALONE_KINDS, SpendLimits, StudySpend
 from wsp.experiments.state import Run
 from wsp.inspection import PASS_BUDGETS
 from wsp.utils.files import read_jsonl
@@ -162,7 +162,7 @@ class RunBudget:
         if phase == "inspection":
             cap = spec.get("pass_budget")
             if (
-                spec["kind"] not in {"inspection", SOL_PILOT_KIND}
+                spec["kind"] not in {"inspection", *STANDALONE_KINDS}
                 or cap not in PASS_BUDGETS
                 or forward_passes not in (0, 1)
             ):

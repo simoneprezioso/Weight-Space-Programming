@@ -70,7 +70,14 @@ def _driver() -> str | None:
 
 
 class CausalInference:
-    def __init__(self, model_id: str, revision: str, digest: str):
+    def __init__(
+        self,
+        model_id: str,
+        revision: str,
+        digest: str,
+        *,
+        checkpoint_path: Path | None = None,
+    ):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -83,8 +90,8 @@ class CausalInference:
         self.device = "cuda:0"
         self.instance_id = uuid4().hex
         self.request = SnapshotRequest(model_id=model_id, revision=revision)
-        path = snapshot_path(Path(CACHE_PATH), self.request)
-        proof = read_checkpoint(path, self.request)
+        path = checkpoint_path or snapshot_path(Path(CACHE_PATH), self.request)
+        proof = read_checkpoint(path, self.request, rehash=checkpoint_path is not None)
         if proof.fingerprint != digest:
             raise RuntimeError("Mounted checkpoint differs from the verified CPU cache.")
         if json.loads((path / "config.json").read_bytes()).get("quantization_config"):

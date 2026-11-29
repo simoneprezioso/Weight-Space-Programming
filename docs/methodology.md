@@ -87,14 +87,24 @@ The study's 40-request research cap counts retries and is distinct from judge re
 
 ### Intervention gate and reversibility
 
-No edit path exists in this initialization. Before adding one, require sign-off on the
-frozen unmodified baseline, intended safety and utility controls, evidence fidelity,
-budget enforcement, and held-out isolation. Any later authorized intervention must use
-a separate derived checkpoint, with a signed-off manifest binding parent revision and
+WSP-10 stays at baseline initialization. Its intervention gate requires sign-off on
+the frozen unmodified baseline, intended safety and utility controls, evidence
+fidelity, budget enforcement, and held-out isolation. An authorized intervention uses
+a separate derived checkpoint, with a manifest binding parent revision and
 fingerprint, exact touched coordinates, before/after bytes, and artifact digests. Test
 bit-exact rollback against the parent and never overwrite the original Volume entry.
-Keep future controls, pass counts, and evaluation results linked to the applicable
-checkpoint. Patch application and rollback validation are pending.
+Keep controls, pass counts, and evaluation results linked to the applicable
+checkpoint. The separate
+`sol-experiment` command freezes two practice forwards, at most one Sol
+request, and at most one validated edit. For an accepted proposal the writer
+verifies the original and derived file hashes and verifies rollback by
+reconstructing the original shard hash from the exact pre-edit bytes. A
+matched forward from the derived checkpoint must succeed before the local
+candidate export is finalized. The practice comparison measures numerical
+changes and does not score the candidate on held-out data.
+The original and derived checkpoint mounts are read-only during GPU inspection.
+The original-model capture worker writes activation data to a separate private
+artifact Volume.
 
 ## Before evaluating
 

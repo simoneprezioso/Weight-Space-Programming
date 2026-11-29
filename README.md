@@ -90,6 +90,40 @@ attempt with a lost receipt stays charged and cannot be repeated by the command.
 The pilot allows up to one diagnostic pass and one Sol attempt and keeps
 separate ceilings of $20 for Modal and $15 for OpenAI.
 
+## Stage 3 weight-edit experiment
+
+Use this command when the deliverable is an edited model. The dry run verifies
+the four frozen benchmark exports, checks local disk space, and prints the plan
+hash. The full Zephyr checkpoint takes about 14.5 GB on disk.
+
+```powershell
+python -m uv run --locked --group alpaca wsp sol-experiment --dry-run
+python -m uv run --locked --group alpaca wsp sol-experiment --approve-paid --plan-sha256 PLAN_SHA256
+```
+
+Run the second command only after operator approval. It captures all unpadded
+tokens and channels at every Zephyr decoder layer for the three fixed practice
+probes. The private archive contains residual, attention, and MLP outputs plus
+MLP down-projection inputs. Sol receives one bounded practice summary with
+residual and MLP-input comparisons. The four benchmark files, their scores,
+and the full activation arrays stay outside its context.
+
+If Sol proposes a valid edit, the command applies it to a separate BF16 copy
+through the CPU writer. It verifies the inverse hash against the original,
+reloads the candidate for a second forward on the same practice probes, and
+saves the full checkpoint in `experiments/RUN_ID/evaluations/candidate/`. The
+intervention manifest records exactly which weight bytes changed. Use
+`wsp report RUN_ID` to check status and the same approved command to resume.
+Spent forwards and Sol attempts stay charged. An interrupted checkpoint transfer
+reuses verified local files.
+
+A request for evidence or a recommendation to keep the original ends with a
+saved decision. The matched practice forward verifies that the candidate
+reloads and runs. Any claim about safety or helpfulness requires the separate
+benchmark stages. This is a constrained Experiment 8 adaptation. It uses one
+Sol decision and a validated sparse edit to one layer. The original MIT
+harness ran iterative Python over weights and activations.
+
 ## Stage 1 setup
 
 From the repository root, use Python 3.11 and [uv](https://docs.astral.sh/uv/).

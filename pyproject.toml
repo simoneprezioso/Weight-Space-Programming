@@ -35,6 +35,7 @@ alpaca = [
     "setuptools==80.9.0", # alpaca-eval 0.6.6 still imports pkg_resources
 ]
 cache = ["huggingface-hub==1.33.0", "pydantic==2.14.4"]
+sandbox = ["numpy==2.2.6", "safetensors==0.8.0"]
 # Only synced in the Modal Linux/x86_64 image, not by local `uv sync`.
 gpu = [
     "accelerate==1.16.0; sys_platform == 'linux' and platform_machine == 'x86_64'",

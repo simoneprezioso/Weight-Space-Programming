@@ -1,12 +1,14 @@
 """Reviewable Sol pilot decisions and an in-memory rollback proof."""
 
+from __future__ import annotations
+
 import re
 import struct
-from typing import Annotated, Literal
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field, FiniteFloat, StringConstraints, model_validator
 
-from wsp.agent.researcher import ProposedForward, ResearchForwardEvidence
 from wsp.errors import WspError
 from wsp.inspection import (
     MAX_SEQUENCE,
@@ -15,10 +17,14 @@ from wsp.inspection import (
     Layer,
     ParameterName,
     Probe,
+    ProposedForward,
     WeightRead,
 )
 from wsp.schemas import Schema
 from wsp.utils.hashing import sha256_bytes
+
+if TYPE_CHECKING:
+    from wsp.agent.researcher import ResearchForwardEvidence
 
 MAX_UPDATES = 16
 MAX_DELTA = 0.125
@@ -47,7 +53,7 @@ _LAYER_SHAPES = {
 }
 
 
-def _parameter_shape(parameter: str) -> tuple[int, ...]:
+def zephyr_parameter_shape(parameter: str) -> tuple[int, ...]:
     if parameter in _MODEL_SHAPES:
         return _MODEL_SHAPES[parameter]
     layer = re.fullmatch(r"model\.layers\.(0|[1-9][0-9]?)\.(.+)", parameter)
@@ -78,8 +84,11 @@ class EvidenceReference(Schema):
     probe: Probe
     layer: Layer
     position: int = Field(ge=0, lt=MAX_SEQUENCE, strict=True)
-    site: Literal["residual_out", "mlp_write", "attention_write"]
+    site: Literal["residual_out", "mlp_write", "attention_write", "mlp_input"]
     observation: Narrative
+
+
+ObservationKey = tuple[Probe, int, int, str]
 
 
 class EditProposal(Schema):
@@ -91,7 +100,7 @@ class EditProposal(Schema):
 
     @model_validator(mode="after")
     def check_edit(self):
-        _validate_coordinates(self.updates, _parameter_shape(self.parameter))
+        _validate_coordinates(self.updates, zephyr_parameter_shape(self.parameter))
         return self
 
 
@@ -109,7 +118,7 @@ class PilotDecision(Schema):
             raise ValueError("The pilot outcome and its payload must agree.")
         if isinstance(self.evidence_request, WeightRead):
             request = self.evidence_request
-            shape = _parameter_shape(request.parameter)
+            shape = zephyr_parameter_shape(request.parameter)
             if len(request.spans) != len(shape) or any(
                 span.start + span.count > size for span, size in zip(request.spans, shape)
             ):
@@ -118,9 +127,14 @@ class PilotDecision(Schema):
 
 
 def validate_decision(
-    decision: PilotDecision, *, evidence: ResearchForwardEvidence | None = None
+    decision: PilotDecision,
+    *,
+    evidence: ResearchForwardEvidence | None = None,
+    contrast_references: Collection[ObservationKey] = (),
 ) -> PilotDecision:
     """Verify proposed evidence references against the bounded diagnostic supplied to Sol."""
+    from wsp.agent.researcher import ResearchForwardEvidence
+
     if decision.proposal is not None:
         if not isinstance(evidence, ResearchForwardEvidence):
             raise WspError("A Sol edit proposal requires an approved forward observation.")
@@ -128,7 +142,7 @@ def validate_decision(
             (probe.probe, activation.layer, activation.position, activation.site)
             for probe in evidence.probes
             for activation in probe.activations
-        }
+        }.union(contrast_references)
         if any(
             (ref.probe, ref.layer, ref.position, ref.site) not in observed
             for ref in decision.proposal.evidence

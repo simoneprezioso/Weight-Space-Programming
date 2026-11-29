@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import ValidationError
 
 from wsp.agent.client import OpenAITransport
 from wsp.agent.prompts import RESEARCH_SYSTEM
@@ -18,13 +18,12 @@ from wsp.inspection import (
     Distribution,
     Evidence,
     ForwardEvidence,
-    ForwardRead,
     Head,
     InspectionMetrics,
     InspectionPlan,
     Layer,
-    Position,
     Probe,
+    ProposedForward,
     Token,
     WeightEvidence,
     WeightRead,
@@ -48,19 +47,6 @@ class ResearchAnalysis(Schema):
     confounders: list[str]
     diagnostic_experiments: list[ProposedDiagnostic]
     uncertainty_and_limitations: list[str]
-
-
-class ProposedForward(Schema):
-    kind: Literal["forward"]
-    probes: tuple[Probe, ...] = Field(min_length=1, max_length=4)
-    layers: tuple[Layer, ...] = Field(max_length=4)
-    positions: tuple[Position, ...] = Field(min_length=1, max_length=2)
-    heads: tuple[Head, ...] = Field(max_length=2)
-
-    @model_validator(mode="after")
-    def validate_query(self):
-        ForwardRead.model_validate(self.model_dump())
-        return self
 
 
 class StudyResearchAnalysis(ResearchAnalysis):

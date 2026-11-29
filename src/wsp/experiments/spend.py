@@ -16,6 +16,8 @@ from wsp.utils.reproducibility import utc_now
 
 MICROS = Decimal(1_000_000)
 SOL_PILOT_KIND = "sol-pilot"
+EXP8_KIND = "exp8"
+STANDALONE_KINDS = {SOL_PILOT_KIND, EXP8_KIND}
 Provider = Literal["openai", "modal"]
 
 
@@ -30,7 +32,7 @@ class SpendLimits(Schema):
     openai_usd: float = Field(gt=0, le=15)
     modal_usd: float = Field(gt=0, le=20)
     research_api_requests: int = Field(ge=1, le=40)
-    agent_inference_calls: int = Field(ge=1, le=10)
+    agent_inference_calls: int = Field(ge=1, le=50)
     modal_unmetered_usd: float = Field(default=0, ge=0, lt=20)
     modal_cpu_core_per_second: float = Field(gt=0)
     modal_gib_per_second: float = Field(gt=0)
@@ -40,8 +42,8 @@ class StudySpend:
     def __init__(self, study: Run):
         self.study = study
         meta = study.meta
-        if meta["spec"]["kind"] not in {"wsp10-study", SOL_PILOT_KIND}:
-            raise WspError("The linked budget owner is not a registered study or Sol pilot.")
+        if meta["spec"]["kind"] not in {"wsp10-study", *STANDALONE_KINDS}:
+            raise WspError("The linked budget owner is not a registered study or Sol run.")
         self.limits = SpendLimits.model_validate(meta["spec"]["spend_limits"])
         if self.limits.modal_unmetered_usd >= self.limits.modal_usd:
             raise WspError("Modal overhead must leave a positive budget for metered work.")
@@ -52,7 +54,7 @@ class StudySpend:
         meta = run.meta
         if key := meta.get("study_id"):
             return cls(Run.open(run.path.parent.parent, key))
-        return cls(run) if meta["spec"]["kind"] == SOL_PILOT_KIND else None
+        return cls(run) if meta["spec"]["kind"] in STANDALONE_KINDS else None
 
     def initialize(self) -> None:
         # Exclusive creation; a missing ledger for an existing study is an error, not a reset.

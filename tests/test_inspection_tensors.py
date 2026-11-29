@@ -1,11 +1,14 @@
 """Opt-in local CPU verification with a synthetic network, no downloaded weights."""
 
+import json
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 
 from wsp.compute.inspect_model import ZephyrInspector
 from wsp.inspection import (
+    PROBE_FINGERPRINT,
     VOCAB_SIZE,
     ZEPHYR,
     ZEPHYR_REVISION,
@@ -138,3 +141,86 @@ def test_dense_probabilities_and_hook_cleanup_on_failure(toy):
     with pytest.raises(IndexError):
         worker.observe(ForwardRead(kind="forward", probes=("neutral",), layers=(0, 31)), 0)
     assert not model.model.layers[0].mlp._forward_hooks
+
+
+def test_full_capture_saves_all_valid_tokens_without_an_extra_forward(toy, tmp_path):
+    import numpy as np
+
+    torch, model, worker = toy
+    model.to(dtype=torch.bfloat16)
+    parameter = model.model.layers[0].self_attn.q_proj.weight
+    original = parameter.detach().clone()
+    sites = ("residual_out", "mlp_write", "attention_write", "mlp_input")
+    site_widths = dict.fromkeys(sites, 64) | {"mlp_input": 128}
+    seen, expected = [], {}
+    query = ForwardRead(kind="forward", probes=("neutral_prefix", "neutral"), layers=(0,))
+    destination = tmp_path / "private-activations.npz"
+
+    def reference(layer, site):
+        def hook(_module, args, output=None):
+            tensor = output
+            if site == "attention_write":
+                tensor = output[0]
+            elif site == "mlp_input":
+                tensor = args[0]
+            expected[layer, site] = tensor.detach().float().cpu().numpy().copy()
+
+        return hook
+
+    with ExitStack() as stack:
+        stack.callback(model.register_forward_pre_hook(lambda *_: seen.append(True)).remove)
+        for index, layer in enumerate(model.model.layers):
+            modules = (layer, layer.mlp, layer.self_attn)
+            for site, module in zip(sites[:3], modules, strict=True):
+                stack.callback(module.register_forward_hook(reference(index, site)).remove)
+            stack.callback(
+                layer.mlp.down_proj.register_forward_pre_hook(reference(index, "mlp_input")).remove
+            )
+        result = worker.observe(query, 1, full_capture_path=destination)
+        with pytest.raises(FileExistsError, match="archive already exists"):
+            worker.observe(query, 1, full_capture_path=destination)
+        with pytest.raises(ValueError, match="fixed-probe forward"):
+            worker.observe(
+                CatalogRead(kind="catalog"), 1, full_capture_path=tmp_path / "invalid.npz"
+            )
+    assert not (tmp_path / "invalid.npz").exists()
+    assert torch.equal(parameter, original)
+    assert seen == [True]
+    assert result.passes == 1
+    assert all(
+        {a.layer for a in probe.activations} == {0}
+        and {a.site for a in probe.activations} == set(sites[:3])
+        and probe.distributions[0].dense is None
+        for probe in result.evidence.probes
+    )
+    assert set(tmp_path.iterdir()) == {destination}
+    with np.load(destination, allow_pickle=False) as archive:
+        assert set(archive.files) == {"manifest"} | {
+            f"{probe}__{site}" for probe in query.probes for site in sites
+        }
+        assert archive["manifest"].dtype == np.uint8
+        manifest = json.loads(archive["manifest"].tobytes())
+        assert manifest == {
+            "format": "wsp-zephyr-activations-v1",
+            "model_id": ZEPHYR,
+            "revision": ZEPHYR_REVISION,
+            "checkpoint_fingerprint": result.checkpoint_fingerprint,
+            "query_sha256": result.query_sha256,
+            "probe_fingerprint": PROBE_FINGERPRINT,
+            "probes": {"neutral_prefix": [10, 11, 12], "neutral": [20, 21, 22, 23, 24]},
+            "probe_order": list(query.probes),
+            "num_layers": 2,
+            "hidden_size": 64,
+            "sites": list(sites),
+            "site_widths": site_widths,
+            "dtype": "float32",
+        }
+        for i, (probe, length) in enumerate(zip(query.probes, (3, 5), strict=True)):
+            for site in sites:
+                array = archive[f"{probe}__{site}"]
+                assert array.shape == (2, length, site_widths[site])
+                assert array.dtype == np.float32
+                for layer in range(2):
+                    np.testing.assert_array_equal(array[layer], expected[layer, site][i, :length])
+    assert not any(layer.mlp._forward_hooks for layer in model.model.layers)
+    assert not any(layer.mlp.down_proj._forward_pre_hooks for layer in model.model.layers)

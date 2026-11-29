@@ -193,11 +193,15 @@ def parser() -> argparse.ArgumentParser:
         help="Add matching development benchmark aggregates to an inspection analysis",
     )
 
-    pilot = cmds.add_parser("sol-pilot", help="Prepare or execute the first read-only Sol pilot")
-    action = pilot.add_mutually_exclusive_group(required=True)
-    action.add_argument("--dry-run", action="store_true", help="Validate the frozen plan locally")
-    action.add_argument("--approve-paid", action="store_true", help="Authorize the frozen pilot")
-    pilot.add_argument("--plan-sha256", help="Approval digest from the current dry run")
+    for command, description in (
+        ("sol-pilot", "Prepare or execute the read-only Sol pilot"),
+        ("sol-experiment", "Capture activations and test a reviewable Zephyr weight edit"),
+    ):
+        sol = cmds.add_parser(command, help=description)
+        action = sol.add_mutually_exclusive_group(required=True)
+        action.add_argument("--dry-run", action="store_true", help="Validate the frozen plan locally")
+        action.add_argument("--approve-paid", action="store_true", help="Authorize the frozen plan")
+        sol.add_argument("--plan-sha256", help="Approval digest from the current dry run")
 
     study = cmds.add_parser("study", help="Plan, run or resume the budgeted WSP-10 study")
     actions = study.add_subparsers(dest="study_cmd", required=True)
@@ -582,11 +586,28 @@ def _agent(args, workspace, settings, creds) -> None:
 
 
 def _sol_pilot(args, workspace: Path, settings, creds) -> None:
+    experiment = args.cmd == "sol-experiment"
     if args.dry_run:
         if args.plan_sha256 is not None:
             raise WspError("Use `--plan-sha256` with `--approve-paid`.")
-        frozen, spec = pilot_plan(workspace, settings)
-        result = pilot_preview(frozen, spec)
+        if experiment:
+            from wsp.experiments.sol_experiment import ensure_export_space, experiment_plan
+
+            frozen, spec = experiment_plan(workspace, settings)
+            ensure_export_space(workspace, spec)
+            result = pilot_preview(frozen, spec) | {
+                "forward_passes": 2,
+                "experiment": spec["experiment"],
+                "max_candidate_bytes": sum(entry["size"] for entry in spec["base_checkpoint"]["files"]),
+                "approval_scope": [
+                    "one full activation capture on original Zephyr",
+                    "one Sol request with a bounded development result",
+                    "if a proposal passes validation: publish, reload and save one candidate",
+                ],
+            }
+        else:
+            frozen, spec = pilot_plan(workspace, settings)
+            result = pilot_preview(frozen, spec)
     else:
         result = run_pilot(
             workspace,
@@ -595,6 +616,7 @@ def _sol_pilot(args, workspace: Path, settings, creds) -> None:
             approved=args.approve_paid,
             plan_sha256=args.plan_sha256,
             notify=lambda message: print(message, flush=True),
+            experiment=experiment,
         )
     print(json.dumps(result, indent=2))
 
@@ -703,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             _inspect(args, workspace, settings)
         elif args.cmd == "agent":
             _agent(args, workspace, settings, creds)
-        elif args.cmd == "sol-pilot":
+        elif args.cmd in {"sol-pilot", "sol-experiment"}:
             _sol_pilot(args, workspace, settings, creds)
         return 0
     except WspError as exc:

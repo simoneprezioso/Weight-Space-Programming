@@ -5,18 +5,20 @@ from typing import Literal
 
 import modal
 
-from wsp.compute.modal_app import build_stage
+from wsp.compute.modal_app import ArtifactMode, build_stage
+from wsp.compute.practice_artifacts import PRACTICE_PROBES
 from wsp.compute.offsetbias import PreferenceBatch
 from wsp.compute.storage import SnapshotRequest
 from wsp.errors import RemoteError, WspError
 from wsp.experiments.budget import RunBudget
 from wsp.experiments.state import Run
-from wsp.inspection import ForwardRead, InspectionReceipt, Query
+from wsp.inspection import ForwardRead, InspectionReceipt, PracticeGeneration, Query
 from wsp.schemas import (
     Checkpoint,
     ClassificationBatch,
     GenerationBatch,
     GenerationRequest,
+    GenerationSettings,
     Runtime,
 )
 from wsp.utils.files import read_jsonl
@@ -79,8 +81,21 @@ class ModalBackend:
             )
 
     @contextmanager
-    def worker(self, phase: Phase, proof: Checkpoint):
-        deployment = build_stage(self.settings, phase)
+    def worker(
+        self,
+        phase: Phase,
+        proof: Checkpoint,
+        *,
+        artifact_run_id: str | None = None,
+        artifact_mode: ArtifactMode | None = None,
+        candidate_slot: str = "",
+        practice_generation: bool = False,
+    ):
+        deployment = (
+            build_stage(self.settings, phase, artifact_mode=artifact_mode)
+            if artifact_mode
+            else build_stage(self.settings, phase)
+        )
         with ExitStack() as stack:
             environment = self.settings.environment
             params = {
@@ -93,9 +108,20 @@ class ModalBackend:
                 params["admission_dict_id"] = admissions.object_id
             stack.enter_context(deployment.app.run(environment_name=environment))
             event(self.log_path, "modal_app", phase=phase, app_id=deployment.app.app_id)
+            if artifact_mode:
+                capture = artifact_mode in {"exp8_capture", "exp8_candidate"}
+                params.update(
+                    artifact_run_id=artifact_run_id,
+                    artifact_volume_id=(deployment.captures if capture else deployment.artifacts).object_id,
+                    use_candidate=artifact_mode in {"candidate", "exp8_candidate"},
+                )
+                if candidate_slot:
+                    params["candidate_slot"] = candidate_slot
+                if capture:
+                    params["exp8_capture"] = True
             worker = deployment.worker(**params)
             if phase == "inspection":
-                yield worker.observe
+                yield worker.generate_practice if practice_generation else worker.observe
             elif phase == "generation":
                 yield worker.generate_batch
             elif phase == "utility_scoring":
@@ -173,16 +199,35 @@ class Runner:
             raise WspError("GPU hardware or runtime versions changed; do not mix outputs.")
 
     @contextmanager
-    def _worker(self, phase: Phase, role: str, request: SnapshotRequest):
+    def _worker(
+        self,
+        phase: Phase,
+        role: str,
+        request: SnapshotRequest,
+        *,
+        artifact_mode: ArtifactMode | None = None,
+        candidate: Checkpoint | None = None,
+        candidate_slot: str = "",
+        practice_generation: bool = False,
+    ):
         self.budget.can_start_gpu()
-        proof = self.checkpoint(role, request)
+        proof = candidate or self.checkpoint(role, request)
+        options = (
+            {"artifact_run_id": self.run.id, "artifact_mode": artifact_mode}
+            if artifact_mode
+            else {}
+        )
+        if candidate_slot:
+            options["candidate_slot"] = candidate_slot
+        if practice_generation:
+            options["practice_generation"] = True
         first = True
         try:
             with ExitStack() as stack:
                 with self.budget.modal_overhead(
                     "worker_setup", self.settings.modal.startup_timeout_seconds
                 ):
-                    method = stack.enter_context(self.backend.worker(phase, proof))
+                    method = stack.enter_context(self.backend.worker(phase, proof, **options))
 
                 def invoke(args, validate, *, passes=0, step=None):
                     nonlocal first
@@ -229,8 +274,10 @@ class Runner:
 
     @contextmanager
     def gpu(
-        self, phase: Literal["generation", "classification", "utility_scoring"],
-        role: str, request: SnapshotRequest,
+        self,
+        phase: Literal["generation", "classification", "utility_scoring"],
+        role: str,
+        request: SnapshotRequest,
     ):
         with self._worker(phase, role, request) as (proof, invoke):
 
@@ -270,8 +317,25 @@ class Runner:
             yield submit
 
     @contextmanager
-    def inspection(self):
-        with self._worker("inspection", "target", self.target_request()) as (proof, invoke):
+    def inspection(
+        self, *, capture: bool = False, candidate: Checkpoint | None = None,
+        exp8: bool = False, candidate_slot: str = "",
+    ):
+        if capture and candidate is not None and not exp8:
+            raise WspError("Full capture is only approved for the original checkpoint.")
+        mode: ArtifactMode | None
+        if exp8 and capture:
+            mode = "exp8_candidate" if candidate is not None else "exp8_capture"
+        else:
+            mode = "capture" if capture else ("candidate" if candidate is not None else None)
+        with self._worker(
+            "inspection",
+            "target",
+            self.target_request(),
+            artifact_mode=mode,
+            candidate=candidate,
+            candidate_slot=candidate_slot,
+        ) as (proof, invoke):
 
             def submit(query: Query, step: int):
                 data = query.model_dump(mode="json")
@@ -280,7 +344,10 @@ class Runner:
 
                 def validate(payload):
                     receipt = InspectionReceipt.model_validate(payload)
-                    if not receipt.matches(query, proof):
+                    if (
+                        not receipt.matches(query, proof)
+                        or (receipt.capture is not None) != capture
+                    ):
                         raise RemoteError(
                             "Inspection receipt did not match the pinned query and checkpoint.",
                             retryable=False,
@@ -293,6 +360,38 @@ class Runner:
                     passes=passes,
                     step=step,
                 )
+
+            yield submit
+
+    @contextmanager
+    def practice_generation(self, *, candidate: Checkpoint | None = None, candidate_slot: str = ""):
+        with self._worker(
+            "inspection", "target", self.target_request(),
+            artifact_mode="candidate" if candidate is not None else None,
+            candidate=candidate, candidate_slot=candidate_slot, practice_generation=True,
+        ) as (proof, invoke):
+
+            def submit(config: GenerationSettings, step: int):
+                data = config.model_dump(mode="json")
+                seed = batch_seed(self.settings.seed, list(PRACTICE_PROBES))
+
+                def validate(payload):
+                    batch = PracticeGeneration.model_validate(payload)
+                    if (
+                        batch.query_sha256 != fingerprint(data)
+                        or batch.checkpoint_fingerprint != proof.fingerprint
+                        or tuple(row.sample_id for row in batch.rows) != PRACTICE_PROBES
+                        or any(
+                            row.model_id != proof.model_id or row.revision != proof.revision
+                            or row.generation_config.settings != config
+                            or row.generation_config.batch_seed != seed
+                            for row in batch.rows
+                        )
+                    ):
+                        raise RemoteError("Practice receipt did not match the frozen batch.")
+                    return batch
+
+                return invoke((data, seed), validate, passes=1, step=step)
 
             yield submit
 

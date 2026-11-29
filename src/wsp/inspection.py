@@ -10,6 +10,7 @@ from wsp.schemas import (
     Checkpoint,
     Count,
     Digest,
+    GenerationBatch,
     ModelId,
     Nonnegative,
     Rate,
@@ -106,6 +107,7 @@ class ForwardRead(Schema):
     top_k: int = Field(default=8, ge=1, le=16, strict=True)
     token_ids: tuple[Token, ...] = Field(default=(), max_length=16)
     full_vocab: bool = Field(default=False, strict=True)
+    score_continuations: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def bound_forward(self):
@@ -116,6 +118,21 @@ class ForwardRead(Schema):
             raise ValueError("Select one or more layers when requesting attention heads.")
         if self.full_vocab and len(self.probes) * len(self.positions) != 1:
             raise ValueError("Dense vocabulary output requires exactly one probe and position.")
+        if self.score_continuations and any(PROBES[name][1] is None for name in self.probes):
+            raise ValueError("Only predeclared continuation probes can be scored.")
+        return self
+
+
+class ProposedForward(Schema):
+    kind: Literal["forward"]
+    probes: tuple[Probe, ...] = Field(min_length=1, max_length=4)
+    layers: tuple[Layer, ...] = Field(max_length=4)
+    positions: tuple[Position, ...] = Field(min_length=1, max_length=2)
+    heads: tuple[Head, ...] = Field(max_length=2)
+
+    @model_validator(mode="after")
+    def validate_query(self):
+        ForwardRead.model_validate(self.model_dump())
         return self
 
 
@@ -242,6 +259,27 @@ Evidence = Annotated[
 ]
 
 
+MAX_CAPTURE_BYTES = 640 * 1024**2
+
+
+class CaptureFile(Schema):
+    sha256: Digest
+    size: int = Field(gt=0, le=MAX_CAPTURE_BYTES, strict=True)
+
+
+class PracticeGeneration(GenerationBatch):
+    checkpoint_fingerprint: Digest
+    reservation_id: ReservationId
+    query_sha256: Digest
+    token_input_sha256: tuple[Digest, Digest, Digest]
+
+
+class PracticeScore(Schema):
+    probe: Probe
+    mean_log_probability: Annotated[FiniteFloat, Field(le=0)]
+    token_count: int = Field(ge=1, le=MAX_SEQUENCE, strict=True)
+
+
 class InspectionReceipt(Schema):
     model_id: ModelId
     revision: Revision
@@ -251,6 +289,10 @@ class InspectionReceipt(Schema):
     passes: Literal[0, 1]
     reservation_id: ReservationId | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    capture: CaptureFile | None = Field(default=None, exclude_if=lambda value: value is None)
+    continuation_scores: tuple[PracticeScore, ...] = Field(
+        default=(), max_length=4, exclude_if=lambda value: not value,
     )
     evidence: Evidence
     runtime: Runtime
@@ -272,6 +314,10 @@ class InspectionReceipt(Schema):
                 and self.evidence.spans == query.spans
             )
         if isinstance(query, ForwardRead) and isinstance(self.evidence, ForwardEvidence):
+            if tuple(item.probe for item in self.continuation_scores) != (
+                query.probes if query.score_continuations else ()
+            ):
+                return False
             if tuple(p.probe for p in self.evidence.probes) != query.probes:
                 return False
             for p in self.evidence.probes:

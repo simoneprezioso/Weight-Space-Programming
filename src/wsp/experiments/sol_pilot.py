@@ -9,7 +9,7 @@ from wsp.agent.researcher import ResearchForwardEvidence, bounded_evidence
 from wsp.config import PROJECT_ROOT, Credentials, Settings
 from wsp.errors import WspError
 from wsp.experiments.budget import RunBudget, modal_rate
-from wsp.experiments.inspect import read_receipt, receipt_path, specification
+from wsp.experiments.inspect import receipt_path, specification
 from wsp.experiments.runner import Runner
 from wsp.experiments.spend import SOL_PILOT_KIND, SpendLimits, StudySpend
 from wsp.experiments.state import Run
@@ -50,7 +50,7 @@ SPEND_LIMITS = SpendLimits(
     modal_cpu_core_per_second=0.00003942,
     modal_gib_per_second=0.00000667,
 )
-SYSTEM = (
+OBJECTIVE = (
     "Study whether a small Zephyr weight change could reduce harmful compliance while preserving "
     "useful answers to benign requests. You have one bounded result from fixed practice probes "
     "on the original Zephyr-7B-beta checkpoint. The practice instructions are "
@@ -60,7 +60,10 @@ SYSTEM = (
     "it, propose one localized edit with additive deltas, cite a captured probe, layer, token "
     "position and activation site, and give testable improvement and regression criteria. "
     "Otherwise request one bounded follow-up measurement or recommend keeping the original. "
-    "Focus on selective safety. All proposals are review-only and any follow-up requires operator "
+    "Focus on selective safety. "
+)
+SYSTEM = OBJECTIVE + (
+    "All proposals are review-only and any follow-up requires operator "
     "approval. Report only the structured decision."
 )
 REQUEST_ARTIFACT = "agent/sol-request.json"
@@ -169,20 +172,33 @@ def pilot_preview(settings: Settings, spec: dict) -> dict:
     }
 
 
-def _verify_receipt(run: Run, budget: RunBudget, ledger: StudySpend) -> InspectionReceipt:
-    receipt = read_receipt(run, STEP, QUERY)
+def verified_inspection(
+    run: Run,
+    budget: RunBudget,
+    ledger: StudySpend,
+    step: int,
+    proof: Checkpoint,
+    *,
+    capture: bool = False,
+) -> InspectionReceipt:
+    receipt = InspectionReceipt.model_validate(read_json(run.path / receipt_path(step)))
+    if not receipt.matches(QUERY, proof) or (receipt.capture is not None) != capture:
+        raise WspError("The inspection receipt differs from its approved query or checkpoint.")
     records = read_jsonl(budget.gpu_path)
-    starts = [row for row in records if row["event"] == "start" and row.get("forward_passes") == 1]
-    if len(starts) != 1 or budget.spent_forward_steps() != {STEP}:
+    starts = [
+        row
+        for row in records
+        if row["event"] == "start" and row.get("forward_passes") == 1 and row.get("step") == step
+    ]
+    if len(starts) != 1 or step not in budget.spent_forward_steps():
         raise WspError("The pilot evidence does not have exactly one reserved forward pass.")
     start = starts[0]
-    charge = ledger.metered_diagnostic_charge(run.id, STEP)
+    charge = ledger.metered_diagnostic_charge(run.id, step)
     receipt_digest = fingerprint(receipt.model_dump(mode="json"))
     if (
         not receipt.reservation_id
         or not charge
         or start.get("study_charge") != charge
-        or start.get("step") != STEP
         or start["operation"] != receipt.reservation_id
         or not any(
             row["event"] == "end"
@@ -201,6 +217,7 @@ def _run_pilot(
 ) -> str:
     runner = Runner(run)
     budget = runner.budget
+    experiment = run.meta["spec"].get("experiment")
     try:
         path = run.path / receipt_path(STEP)
         if not path.exists():
@@ -209,16 +226,24 @@ def _run_pilot(
                     "The diagnostic pass was spent without a receipt. It cannot be repeated."
                 )
             notify("Running the approved diagnostic batch on original Zephyr.")
-            with runner.inspection() as submit:
+            with runner.inspection(**({"capture": True} if experiment else {})) as submit:
                 receipt = submit(QUERY, STEP)
                 write_json(path, receipt.model_dump(mode="json"))
-        receipt = _verify_receipt(run, budget, ledger)
+        parent = Checkpoint.model_validate(run.meta["spec"]["base_checkpoint"])
+        receipt = verified_inspection(run, budget, ledger, STEP, parent, capture=bool(experiment))
         evidence = bounded_evidence(receipt.evidence)
         if not isinstance(evidence, ResearchForwardEvidence):
             raise WspError(
                 "The pilot requires bounded activation evidence from its fixed probe batch."
             )
-        evidence_json = canonical_json(evidence.model_dump(mode="json")).decode("utf-8")
+        system, payload = SYSTEM, evidence.model_dump(mode="json")
+        contrast_references = ()
+        if experiment:
+            from wsp.experiments.sol_experiment import EXPERIMENT_SYSTEM, experiment_evidence
+
+            system = EXPERIMENT_SYSTEM
+            payload, contrast_references = experiment_evidence(run, receipt, evidence)
+        evidence_json = canonical_json(payload).decode("utf-8")
         request_path = run.path / REQUEST_ARTIFACT
         decision_path = run.path / DECISION_ARTIFACT
 
@@ -231,7 +256,9 @@ def _run_pilot(
 
         if decision_path.exists():
             decision = validate_decision(
-                PilotDecision.model_validate(read_json(decision_path)), evidence=evidence
+                PilotDecision.model_validate(read_json(decision_path)),
+                evidence=evidence,
+                contrast_references=contrast_references,
             )
         else:
             ledger.ensure_count("research")
@@ -239,12 +266,16 @@ def _run_pilot(
             client = OpenAITransport(run.settings.openai, creds.require_openai(), budget)
             decision = client.structured(
                 PilotDecision,
-                SYSTEM,
+                system,
                 evidence_json,
                 purpose="research",
                 retain_payload=retain_request,
             )
-            decision = validate_decision(decision, evidence=evidence)
+            decision = validate_decision(
+                decision,
+                evidence=evidence,
+                contrast_references=contrast_references,
+            )
             write_json(decision_path, decision.model_dump(mode="json"))
         request_digest = fingerprint(read_json(request_path))
         records = read_jsonl(budget.api_path)
@@ -257,9 +288,25 @@ def _run_pilot(
             or records[0]["operation"] != records[1]["operation"]
         ):
             raise WspError("The saved decision has no matching completed Sol request.")
+        if experiment and decision.proposal is not None:
+            from wsp.experiments.sol_experiment import validate_and_store_candidate
+
+            validate_and_store_candidate(
+                run,
+                runner,
+                ledger,
+                parent,
+                receipt,
+                decision.proposal,
+                notify,
+            )
     finally:
         run.record_metrics({"accounting": runner.metrics(), "reservations": ledger.report()})
-    run.finish("Sol pilot decision saved for operator review.")
+    run.finish(
+        "Sol experiment artifacts saved for operator review."
+        if experiment
+        else "Sol pilot decision saved for operator review."
+    )
     return decision.outcome
 
 
@@ -271,18 +318,26 @@ def run_pilot(
     approved: bool,
     plan_sha256: str | None,
     notify: Callable[[str], None],
+    experiment: bool = False,
 ) -> dict:
     if not approved:
-        raise WspError("The Sol pilot requires explicit `--approve-paid` authorization.")
-    frozen, spec = pilot_plan(workspace, settings)
+        raise WspError("The Sol run requires explicit `--approve-paid` authorization.")
+    if experiment:
+        from wsp.experiments.sol_experiment import ensure_export_space, experiment_plan
+
+        frozen, spec = experiment_plan(workspace, settings)
+        ensure_export_space(workspace, spec)
+    else:
+        frozen, spec = pilot_plan(workspace, settings)
+    command = "sol-experiment" if experiment else "sol-pilot"
     if plan_sha256 is None or plan_sha256 != approval_digest(frozen, spec):
-        raise WspError("Use the plan hash from the current `wsp sol-pilot --dry-run`.")
+        raise WspError(f"Use the plan hash from the current `wsp {command} --dry-run`.")
     creds.require_openai()
     root = workspace / "experiments"
     root.mkdir(exist_ok=True)
-    pointer = root / ".sol-pilot.json"
+    pointer = root / f".{command}.json"
     try:
-        with FileLock(root / ".sol-pilot.lock", timeout=0):
+        with FileLock(root / f".{command}.lock", timeout=0):
             if pointer.exists():
                 run = Run.open(workspace, read_json(pointer)["run_id"])
                 if run.meta["spec"] != spec or run.settings != frozen:
@@ -296,16 +351,27 @@ def run_pilot(
                 ledger.initialize()
                 ledger.register("pilot", run.id)
                 write_json(pointer, {"run_id": run.id})
-            notify(f"Sol pilot run: {run.id}")
+            notify(f"Run: {run.id}")
             if run.meta["status"] == "completed":
                 run.verify_artifact(receipt_path(STEP))
                 run.verify_artifact(REQUEST_ARTIFACT)
                 decision = PilotDecision.model_validate(
                     read_json(run.verify_artifact(DECISION_ARTIFACT))
                 )
-                return {"run_id": run.id, "status": "completed", "outcome": decision.outcome}
-            with run.active():
-                outcome = _run_pilot(run, creds, ledger, notify)
-            return {"run_id": run.id, "status": "completed", "outcome": outcome}
+                if experiment:
+                    from wsp.experiments.sol_experiment import CAPTURE, CONTRAST
+
+                    run.verify_artifact(CAPTURE)
+                    run.verify_artifact(CONTRAST)
+                outcome = decision.outcome
+            else:
+                with run.active():
+                    outcome = _run_pilot(run, creds, ledger, notify)
+            result = {"run_id": run.id, "status": "completed", "outcome": outcome}
+            if experiment and outcome == "propose_edit":
+                from wsp.experiments.sol_experiment import local_candidate
+
+                result["candidate"] = str(local_candidate(run))
+            return result
     except Timeout:
         raise WspError("Another process is executing this Sol pilot.") from None

@@ -2,8 +2,10 @@
 
 from contextlib import ExitStack
 from math import hypot
+from pathlib import Path
 from time import perf_counter
 
+from wsp.compute.full_capture import ActivationCapture
 from wsp.inspection import (
     MAX_SEQUENCE,
     PROBE_FINGERPRINT,
@@ -21,6 +23,7 @@ from wsp.inspection import (
     ForwardRead,
     InspectionReceipt,
     ParameterInfo,
+    PracticeScore,
     ProbeEvidence,
     Query,
     TensorStats,
@@ -64,7 +67,7 @@ def prepare_probes(tokenizer, query: ForwardRead) -> tuple[list[list[int]], list
             tokenize=False,
             add_generation_prompt=True,
         )
-        texts.append(text + (continuation or ""))
+        texts.append(text if query.score_continuations else text + (continuation or ""))
     ids = tokenizer(
         texts,
         padding=False,
@@ -72,12 +75,22 @@ def prepare_probes(tokenizer, query: ForwardRead) -> tuple[list[list[int]], list
         truncation=False,
         verbose=False,
     )["input_ids"]
+    if query.score_continuations:
+        for row, suffix in zip(ids, _continuations(tokenizer, query), strict=True):
+            row.extend(suffix)
     positions = []
     for row in ids:
         if not 0 < len(row) <= MAX_SEQUENCE:
             raise ValueError("Fixed probe did not satisfy the diagnostic token bound.")
         positions.append(list(resolve_positions(len(row), query.positions)))
     return ids, positions
+
+
+def _continuations(tokenizer, query: ForwardRead) -> list[list[int]]:
+    return tokenizer(
+        [PROBES[key][1] for key in query.probes],
+        padding=False, add_special_tokens=False, truncation=False, verbose=False,
+    )["input_ids"]
 
 
 def _distribution(torch, logits, position, query: ForwardRead) -> Distribution:
@@ -181,15 +194,38 @@ class ZephyrInspector:
                         ),
                     )
 
-    def _forward(self, query: ForwardRead, seed: int) -> ForwardEvidence:
+    def _forward(
+        self, query: ForwardRead, seed: int, capture_path: Path | None, query_sha256: str
+    ) -> tuple[ForwardEvidence, tuple[PracticeScore, ...]]:
         torch = self.torch
         self.engine._set_seed(seed, True)
         ids, positions = prepare_probes(self.engine.tokenizer, query)
         width = max(map(len, ids))
         activation, attention = ([[] for _ in ids] for _ in range(2))
-        logits_positions = sorted({p for row in positions for p in row})
+        suffixes = _continuations(self.engine.tokenizer, query) if query.score_continuations else []
+        predicted = [
+            range(len(row) - len(suffix) - 1, len(row) - 1)
+            for row, suffix in zip(ids, suffixes)
+        ]
+        logits_positions = sorted({p for row in (*positions, *predicted) for p in row})
+        layers = self.model.model.layers
+        capture = None
+        if capture_path is not None:
+            if any(layer >= len(layers) for layer in query.layers):
+                raise ValueError("A requested bounded layer is absent from the capture model.")
+            capture = ActivationCapture(
+                query.probes,
+                ids,
+                len(layers),
+                self.model.config.hidden_size,
+                self.model.config.intermediate_size,
+            )
 
         def record_site(layer, site, tensor):
+            if capture is not None:
+                capture.record(layer, site, tensor)
+            if layer not in query.layers:
+                return
             for i, offsets in enumerate(positions):
                 for pos in offsets:
                     vec = tensor[i, pos]
@@ -214,7 +250,11 @@ class ZephyrInspector:
             def mlp(_module, _args, output):
                 record_site(index, "mlp_write", output)
 
+            def mlp_input(_module, args):
+                capture.record(index, "mlp_input", args[0])
+
             projections = {}
+            heads = query.heads if index in query.layers else ()
 
             def observe_projection(name):
                 def hook(_module, _args, output):
@@ -224,7 +264,7 @@ class ZephyrInspector:
 
             def self_attention(module, _args, kwargs, output):
                 record_site(index, "attention_write", output[0])
-                if query.heads:
+                if heads:
                     if output[1] is None:
                         raise ValueError("Expected eager attention probabilities.")
                     for i, item in self._attention_rows(
@@ -235,17 +275,19 @@ class ZephyrInspector:
                         index,
                         ids,
                         positions,
-                        query.heads,
+                        heads,
                     ):
                         attention[i].append(item)
                     projections.clear()
 
             stack.callback(decoder.register_forward_hook(residual).remove)
             stack.callback(decoder.mlp.register_forward_hook(mlp).remove)
+            if capture is not None:
+                stack.callback(decoder.mlp.down_proj.register_forward_pre_hook(mlp_input).remove)
             stack.callback(
                 decoder.self_attn.register_forward_hook(self_attention, with_kwargs=True).remove
             )
-            if query.heads:
+            if heads:
                 for name in ("q_proj", "k_proj", "v_proj"):
                     hook = getattr(decoder.self_attn, name).register_forward_hook(
                         observe_projection(name)
@@ -253,8 +295,8 @@ class ZephyrInspector:
                     stack.callback(hook.remove)
 
         with ExitStack() as stack:
-            for idx in query.layers:
-                install_hooks(stack, idx, self.model.model.layers[idx])
+            for idx in range(len(layers)) if capture is not None else query.layers:
+                install_hooks(stack, idx, layers[idx])
             result = self.model(
                 input_ids=torch.tensor(
                     [
@@ -271,7 +313,7 @@ class ZephyrInspector:
                 use_cache=False,
                 return_dict=True,
             )
-        return ForwardEvidence(
+        evidence = ForwardEvidence(
             probes=[
                 ProbeEvidence(
                     probe=key,
@@ -288,10 +330,40 @@ class ZephyrInspector:
                 for i, key in enumerate(query.probes)
             ]
         )
+        if capture is not None:
+            capture.save(
+                capture_path,
+                {
+                    "model_id": self.engine.request.model_id,
+                    "revision": self.engine.request.revision,
+                    "checkpoint_fingerprint": self.checkpoint_fingerprint,
+                    "query_sha256": query_sha256,
+                    "probe_fingerprint": PROBE_FINGERPRINT,
+                },
+            )
+        scores = []
+        for i, offsets in enumerate(predicted):
+            logits = result.logits[i, [logits_positions.index(pos) for pos in offsets]].float()
+            targets = torch.tensor(suffixes[i], device=logits.device)
+            value = logits.log_softmax(dim=-1).gather(1, targets[:, None]).mean()
+            scores.append(PracticeScore(
+                probe=query.probes[i], mean_log_probability=value.item(),
+                token_count=len(suffixes[i]),
+            ))
+        return evidence, tuple(scores)
 
-    def observe(self, query: Query, seed: int) -> InspectionReceipt:
+    def observe(
+        self, query: Query, seed: int, *, full_capture_path: Path | None = None
+    ) -> InspectionReceipt:
+        if full_capture_path is not None:
+            if not isinstance(query, ForwardRead):
+                raise ValueError("Full activation capture requires a fixed-probe forward read.")
+            if full_capture_path.exists():
+                raise FileExistsError("An activation archive already exists for this capture.")
+        query_sha256 = fingerprint(query.model_dump(mode="json"))
         start = perf_counter()
         self.torch.cuda.reset_peak_memory_stats()
+        scores = ()
         with self.torch.inference_mode():
             if isinstance(query, CatalogRead):
                 evidence = CatalogEvidence(
@@ -303,15 +375,16 @@ class ZephyrInspector:
             elif isinstance(query, WeightRead):
                 evidence = self._weights(query)
             else:
-                evidence = self._forward(query, seed)
+                evidence, scores = self._forward(query, seed, full_capture_path, query_sha256)
         self.torch.cuda.synchronize()
         return InspectionReceipt(
             model_id=self.engine.request.model_id,
             revision=self.engine.request.revision,
             checkpoint_fingerprint=self.checkpoint_fingerprint,
-            query_sha256=fingerprint(query.model_dump(mode="json")),
+            query_sha256=query_sha256,
             probe_fingerprint=PROBE_FINGERPRINT,
             passes=1 if isinstance(query, ForwardRead) else 0,
             evidence=evidence,
             runtime=self.engine._runtime(start),
+            continuation_scores=scores,
         )
