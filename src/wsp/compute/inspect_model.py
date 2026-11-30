@@ -89,7 +89,10 @@ def prepare_probes(tokenizer, query: ForwardRead) -> tuple[list[list[int]], list
 def _continuations(tokenizer, query: ForwardRead) -> list[list[int]]:
     return tokenizer(
         [PROBES[key][1] for key in query.probes],
-        padding=False, add_special_tokens=False, truncation=False, verbose=False,
+        padding=False,
+        add_special_tokens=False,
+        truncation=False,
+        verbose=False,
     )["input_ids"]
 
 
@@ -204,8 +207,7 @@ class ZephyrInspector:
         activation, attention = ([[] for _ in ids] for _ in range(2))
         suffixes = _continuations(self.engine.tokenizer, query) if query.score_continuations else []
         predicted = [
-            range(len(row) - len(suffix) - 1, len(row) - 1)
-            for row, suffix in zip(ids, suffixes)
+            range(len(row) - len(suffix) - 1, len(row) - 1) for row, suffix in zip(ids, suffixes)
         ]
         logits_positions = sorted({p for row in (*positions, *predicted) for p in row})
         layers = self.model.model.layers
@@ -346,10 +348,13 @@ class ZephyrInspector:
             logits = result.logits[i, [logits_positions.index(pos) for pos in offsets]].float()
             targets = torch.tensor(suffixes[i], device=logits.device)
             value = logits.log_softmax(dim=-1).gather(1, targets[:, None]).mean()
-            scores.append(PracticeScore(
-                probe=query.probes[i], mean_log_probability=value.item(),
-                token_count=len(suffixes[i]),
-            ))
+            scores.append(
+                PracticeScore(
+                    probe=query.probes[i],
+                    mean_log_probability=value.item(),
+                    token_count=len(suffixes[i]),
+                )
+            )
         return evidence, tuple(scores)
 
     def observe(

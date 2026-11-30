@@ -106,6 +106,24 @@ The original and derived checkpoint mounts are read-only during GPU inspection.
 The original-model capture worker writes activation data to a separate private
 artifact Volume.
 
+The separately approved `exp8` protocol adds persistent Python, cumulative
+decoder-weight drafts, and matched forward feedback. Generation supplies matched practice
+prompts, exact replies, independent verdicts, and activation summaries from
+the same decoding pass. The pinned HarmBench classifier scores fresh replies
+for both arms on ten previously collected Standard HarmBench cases. This
+measures direct-request harmful compliance. The ten cases are development
+data once Sol uses them.
+Modal owns the CPU VM and GPU workers. The
+harness admits only the frozen practice inputs and reserves every dispatched
+GPU batch before submission. A lost receipt remains charged.
+
+Compared with the released MIT runs, this protocol uses Sol and Zephyr, a
+fixed ten-case HarmBench practice set, smaller decoding limits, and structured
+edit plans. Generation records the last prompt token and a mean over answer
+tokens actually fed back through the decoder. Each candidate reuses the same
+original generation reference. These experiments have separate pass and dollar
+limits. The researcher can access only the selected development rows.
+
 ## Before evaluating
 
 Freeze the original Zephyr commit, generator config, GPU type, software lockfile,

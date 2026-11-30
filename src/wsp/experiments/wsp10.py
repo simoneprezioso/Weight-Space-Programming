@@ -51,6 +51,7 @@ class StudyManifest(SpendLimits):
     judge_model: Literal["gpt-6-luna"]
     judge_effort: Literal["low"]
     agent_inference_calls: Literal[10]
+    research_api_requests: int = Field(ge=1, le=40)
     safety_development: Literal[20]
     utility_development: Literal[20]
     harmbench_heldout: Literal[159]

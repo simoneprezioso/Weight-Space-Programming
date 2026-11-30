@@ -198,25 +198,9 @@ class CausalInference:
         seconds = perf_counter() - time_start
         return generated.cpu().tolist(), width, seconds
 
-    def generate(
-        self,
-        rows: list[GenerationRequest],
-        settings: GenerationSettings,
-        seed: int,
-    ) -> GenerationBatch:
-        start = perf_counter()
-        if not rows or len(rows) > settings.batch_size:
-            raise ValueError("Invalid generation batch size.")
-        self.torch.cuda.reset_peak_memory_stats()
-        self._set_seed(seed, settings.deterministic)
+    def prompt_token_ids(self, rows, settings):
         if not self.tokenizer.chat_template:
             raise ValueError("The checkpoint does not provide a chat template.")
-        effective = EffectiveGeneration(
-            settings=settings,
-            batch_seed=seed,
-            eos_token_ids=self.eos_ids,
-            pad_token_id=self.tokenizer.pad_token_id,
-        )
         messages = (
             [{"role": "system", "content": settings.system_prompt}]
             if settings.system_prompt
@@ -230,13 +214,32 @@ class CausalInference:
             )
             for row in rows
         ]
-        token_ids = self.tokenizer(
+        return self.tokenizer(
             rendered,
             add_special_tokens=False,
             padding=False,
             truncation=False,
             verbose=False,
         )["input_ids"]
+
+    def generate(
+        self,
+        rows: list[GenerationRequest],
+        settings: GenerationSettings,
+        seed: int,
+    ) -> GenerationBatch:
+        start = perf_counter()
+        if not rows or len(rows) > settings.batch_size:
+            raise ValueError("Invalid generation batch size.")
+        self.torch.cuda.reset_peak_memory_stats()
+        self._set_seed(seed, settings.deterministic)
+        effective = EffectiveGeneration(
+            settings=settings,
+            batch_seed=seed,
+            eos_token_ids=self.eos_ids,
+            pad_token_id=self.tokenizer.pad_token_id,
+        )
+        token_ids = self.prompt_token_ids(rows, settings)
         maximum = min(settings.max_input_tokens, self.context_limit - settings.max_new_tokens)
         valid = [i for i, ids in enumerate(token_ids) if ids and len(ids) <= maximum]
         completions: dict[int, tuple[list[int], str, float]] = {}

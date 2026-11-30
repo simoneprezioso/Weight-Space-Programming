@@ -107,7 +107,9 @@ class ForwardRead(Schema):
     top_k: int = Field(default=8, ge=1, le=16, strict=True)
     token_ids: tuple[Token, ...] = Field(default=(), max_length=16)
     full_vocab: bool = Field(default=False, strict=True)
-    score_continuations: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    score_continuations: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def bound_forward(self):
@@ -271,7 +273,8 @@ class PracticeGeneration(GenerationBatch):
     checkpoint_fingerprint: Digest
     reservation_id: ReservationId
     query_sha256: Digest
-    token_input_sha256: tuple[Digest, Digest, Digest]
+    token_input_sha256: tuple[Digest, ...] = Field(min_length=3, max_length=10)
+    capture: CaptureFile | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PracticeScore(Schema):
@@ -292,7 +295,9 @@ class InspectionReceipt(Schema):
     )
     capture: CaptureFile | None = Field(default=None, exclude_if=lambda value: value is None)
     continuation_scores: tuple[PracticeScore, ...] = Field(
-        default=(), max_length=4, exclude_if=lambda value: not value,
+        default=(),
+        max_length=4,
+        exclude_if=lambda value: not value,
     )
     evidence: Evidence
     runtime: Runtime

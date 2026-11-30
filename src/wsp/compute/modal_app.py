@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -5,15 +6,27 @@ from typing import TYPE_CHECKING, Literal
 import modal
 from pydantic import TypeAdapter
 
+from wsp.compute.generation_trace import GenerationTrace
 from wsp.compute.inference import CausalInference
-from wsp.compute.inspect_model import ZephyrInspector, prepare_probes
+from wsp.compute.inspect_model import ZephyrInspector
 from wsp.compute.offsetbias import MODEL, REVISION, PreferenceRequest, judge_batch
 from wsp.compute.practice_artifacts import (
-    ARTIFACT_MOUNT, CAPTURE_MOUNT, PRACTICE_PROBES, activation_path, candidate_path, edit_request_path,
+    ARTIFACT_MOUNT,
+    CAPTURE_MOUNT,
+    activation_path,
+    candidate_path,
+    edit_request_path,
 )
 from wsp.compute.storage import CACHE_PATH, SnapshotRequest, hydrate_snapshot, snapshot_path
+from wsp.errors import WspError
 from wsp.inspection import (
-    PROBES, ZEPHYR, ZEPHYR_REVISION, CaptureFile, ForwardRead, PracticeGeneration, Query, ReservationId,
+    ZEPHYR,
+    ZEPHYR_REVISION,
+    CaptureFile,
+    ForwardRead,
+    PracticeGeneration,
+    Query,
+    ReservationId,
 )
 from wsp.schemas import Checkpoint, ClassificationRequest, GenerationRequest, GenerationSettings
 from wsp.utils.hashing import fingerprint, sha256_file
@@ -22,7 +35,12 @@ if TYPE_CHECKING:
     from wsp.config import ModalSettings
 
 Stage = Literal[
-    "cache", "generation", "classification", "utility_scoring", "inspection", "publish",
+    "cache",
+    "generation",
+    "classification",
+    "utility_scoring",
+    "inspection",
+    "publish",
     "research_publish",
 ]
 ArtifactMode = Literal["capture", "candidate", "exp8_capture", "exp8_candidate"]
@@ -108,7 +126,8 @@ class _ZephyrInspector:
         options = {}
         if self.use_candidate:
             options["checkpoint_path"] = (
-                Path(ARTIFACT_MOUNT) / candidate_path(self.artifact_run_id, self.candidate_slot)
+                Path(ARTIFACT_MOUNT)
+                / candidate_path(self.artifact_run_id, self.candidate_slot)
                 / "checkpoint"
             )
         self.inspector = ZephyrInspector(
@@ -149,7 +168,9 @@ class _ZephyrInspector:
             raise RuntimeError(f"Inspection failed ({type(exc).__name__}).") from None
 
     @modal.method()
-    def generate_practice(self, generation: dict, seed: int, reservation_id: str) -> dict:
+    def generate_practice(
+        self, requests: list[dict], generation: dict, seed: int, reservation_id: str
+    ) -> dict:
         try:
             operation = TypeAdapter(ReservationId).validate_python(reservation_id)
             config = GenerationSettings.model_validate(generation)
@@ -157,16 +178,38 @@ class _ZephyrInspector:
                 raise ValueError("The practice decoding configuration exceeds its approved scope.")
             if not self.admissions.put(operation, True, skip_if_exists=True):
                 raise RuntimeError("This practice generation was already admitted.")
-            rows = [GenerationRequest(sample_id=probe, prompt=PROBES[probe][0])
-                    for probe in PRACTICE_PROBES]
-            batch = self.inspector.engine.generate(rows, config, seed)
-            inputs, _ = prepare_probes(
-                self.inspector.engine.tokenizer, ForwardRead(kind="forward", probes=PRACTICE_PROBES),
+            if not self.exp8_capture or not self.artifact_volume_id:
+                raise ValueError("The graded practice pass requires its private capture mount.")
+            engine = self.inspector.engine
+            rows = [GenerationRequest.model_validate(item) for item in requests]
+            if len(rows) != 10 or len({row.sample_id for row in rows}) != 10:
+                raise ValueError("Practice requires ten operator-frozen inputs.")
+            trace = GenerationTrace(tuple(row.sample_id for row in rows))
+            with ExitStack() as hooks:
+                trace.install(hooks, engine.model)
+                batch = engine.generate(rows, config, seed)
+            inputs = tuple(fingerprint(row) for row in engine.prompt_token_ids(rows, config))
+            path = Path(CAPTURE_MOUNT) / activation_path(self.artifact_run_id, operation)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            trace.save(
+                path,
+                batch,
+                {
+                    "checkpoint_fingerprint": self.digest,
+                    "reservation_id": operation,
+                    "token_input_sha256": inputs,
+                    "reply_sha256": [fingerprint(row.completion) for row in batch.rows],
+                },
             )
+            capture = CaptureFile(sha256=sha256_file(path), size=path.stat().st_size)
+            modal.Volume.from_id(self.artifact_volume_id).commit()
             return PracticeGeneration(
-                **batch.model_dump(), checkpoint_fingerprint=self.digest,
-                reservation_id=operation, query_sha256=fingerprint(generation),
-                token_input_sha256=tuple(fingerprint(row) for row in inputs),
+                **batch.model_dump(),
+                checkpoint_fingerprint=self.digest,
+                reservation_id=operation,
+                query_sha256=fingerprint(generation),
+                token_input_sha256=inputs,
+                capture=capture,
             ).model_dump(mode="json")
         except Exception as exc:
             raise RuntimeError(f"Practice generation failed ({type(exc).__name__}).") from None
@@ -194,7 +237,9 @@ def artifact_volume(settings: "ModalSettings", *, create: bool = False) -> modal
 def capture_volume(settings: "ModalSettings", *, create: bool = False) -> modal.Volume:
     return modal.Volume.from_name(
         "wsp-exp8-captures-" + fingerprint(settings.volume)[:20],
-        environment_name=settings.environment, create_if_missing=create, version=2,
+        environment_name=settings.environment,
+        create_if_missing=create,
+        version=2,
     )
 
 
@@ -267,13 +312,19 @@ def build_stage(
 
         return ModalStage(app=app, function=cache)
 
-    artifacts = artifact_volume(settings, create=True) if (
-        artifact_mode in {"capture", "candidate", "exp8_candidate"}
-        or stage in {"publish", "research_publish"}
-    ) else None
-    captures = capture_volume(settings, create=True) if (
-        artifact_mode in {"exp8_capture", "exp8_candidate"}
-    ) else None
+    artifacts = (
+        artifact_volume(settings, create=True)
+        if (
+            artifact_mode in {"capture", "candidate", "exp8_candidate"}
+            or stage in {"publish", "research_publish"}
+        )
+        else None
+    )
+    captures = (
+        capture_volume(settings, create=True)
+        if (artifact_mode in {"exp8_capture", "exp8_candidate"})
+        else None
+    )
     mounts = {CACHE_PATH: volume.with_mount_options(read_only=True)}
     if artifacts is not None:
         mounts[ARTIFACT_MOUNT] = (
@@ -286,14 +337,24 @@ def build_stage(
     if stage == "research_publish":
 
         @app.function(
-            image=image, name="publish_research_candidate", serialized=True, volumes=mounts,
-            cpu=(CACHE_CORES, CACHE_CORES), memory=(CACHE_MIB, CACHE_MIB), max_containers=1,
-            timeout=settings.download_timeout_seconds, scaledown_window=settings.idle_seconds, retries=0,
+            image=image,
+            name="publish_research_candidate",
+            serialized=True,
+            volumes=mounts,
+            cpu=(CACHE_CORES, CACHE_CORES),
+            memory=(CACHE_MIB, CACHE_MIB),
+            max_containers=1,
+            timeout=settings.download_timeout_seconds,
+            scaledown_window=settings.idle_seconds,
+            retries=0,
             block_network=True,
         )
         def research_publish(run_id: str, slot: str, original: dict, round_number: int) -> dict:
             from wsp.compute.research_edits import (
-                MAX_EDIT_PLAN_BYTES, ResearchEditPlan, publish_research_edits, verify_research_edits,
+                MAX_EDIT_PLAN_BYTES,
+                ResearchEditPlan,
+                publish_research_edits,
+                verify_research_edits,
             )
 
             try:
@@ -316,10 +377,16 @@ def build_stage(
                         raise ValueError("The saved candidate used a different draft.")
                 else:
                     receipt = publish_research_edits(
-                        parent_path, dest, parent, plan, round_number=round_number,
+                        parent_path,
+                        dest,
+                        parent,
+                        plan,
+                        round_number=round_number,
                     )
                 artifacts.commit()
                 return receipt.derived_checkpoint.model_dump(mode="json")
+            except WspError:
+                return {"rejected": True}
             except Exception as exc:
                 raise RuntimeError(f"Research checkpoint failed ({type(exc).__name__}).") from None
 

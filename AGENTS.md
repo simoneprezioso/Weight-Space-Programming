@@ -38,3 +38,13 @@
   retries, at most 40 research API attempts and at most 10 diagnostic forward passes.
   Every paid study stage requires `--approve-paid`. Keep the safety cohort archive-only
   and the WSP-10 intervention disabled until baseline and controls are validated.
+- The separate `wsp exp8` path may run Sol-authored Python only in its isolated
+  CPU VM, with outbound networking blocked, zero credentials, a read-only pinned
+  parent checkpoint, and access only to fixed practice evidence. The controller
+  enforces the paid approval, caps, allowed weight edits, and final selection.
+  Only bounded scalar cell results may leave the VM for Sol. The controller
+  may supply per-case grades and exact prompt/reply records only from the
+  ten allowlisted Standard HarmBench practice cases. The original runs
+  and all other evaluation rows stay private. Keep the original benchmarks,
+  scoring, WSP-10, and pilot paths outside the session. This exception
+  applies only to the iterative research path.

@@ -9,9 +9,9 @@ import modal
 from modal.stream_type import StreamType
 from pydantic import Field, FiniteFloat, StringConstraints, ValidationError
 
-from wsp.compute.modal_app import artifact_volume
 from wsp.compute.practice_artifacts import run_path
 from wsp.compute.research_sandbox_worker import (
+    MAX_CAPTURE_STEP,
     MAX_DRAFT_BYTES,
     MAX_METRICS,
     MAX_REPLY_BYTES,
@@ -21,7 +21,7 @@ from wsp.compute.research_sandbox_worker import (
 from wsp.compute.storage import SnapshotRequest, snapshot_path
 from wsp.config import PROJECT_ROOT, ModalSettings
 from wsp.errors import RemoteError, WspError
-from wsp.inspection import PASS_BUDGETS, ZEPHYR, ZEPHYR_REVISION, CaptureFile
+from wsp.inspection import ZEPHYR, ZEPHYR_REVISION, CaptureFile
 from wsp.schemas import Checkpoint, Digest, Schema
 from wsp.utils.hashing import canonical_json, sha256_bytes, sha256_file
 
@@ -31,7 +31,6 @@ SANDBOX_TOTAL_SECONDS = 1800
 SANDBOX_IDLE_SECONDS = 300
 SANDBOX_CELL_SECONDS = 45
 WEIGHTS_MOUNT = "/wsp/weights"
-RESEARCH_ARTIFACTS_MOUNT = "/wsp/artifacts"
 SCRATCH = "/tmp/wsp-session"
 WORKER = "/opt/wsp-cell.py"
 
@@ -89,6 +88,7 @@ class ResearchSandbox:
         self._cell_seconds = cell_seconds
         self._closed = False
         self._imported: dict[int, CaptureFile] = {}
+        self._practice: dict[int, str] = {}
 
     @property
     def id(self) -> str:
@@ -115,7 +115,7 @@ class ResearchSandbox:
             raise WspError("The research sandbox time limits exceed the fixed protocol.")
         if (parent.model_id, parent.revision) != (ZEPHYR, ZEPHYR_REVISION):
             raise WspError("The research sandbox requires the pinned Zephyr checkpoint.")
-        scope = run_path(run_id).as_posix()
+        run_path(run_id)
         request = SnapshotRequest(model_id=parent.model_id, revision=parent.revision)
         weights = modal.Volume.from_name(
             settings.volume, environment_name=settings.environment, version=2
@@ -123,9 +123,6 @@ class ResearchSandbox:
         mounts = {
             WEIGHTS_MOUNT: weights.with_mount_options(
                 read_only=True, sub_path=snapshot_path(Path("."), request).as_posix()
-            ),
-            RESEARCH_ARTIFACTS_MOUNT: artifact_volume(settings).with_mount_options(
-                read_only=True, sub_path=scope
             ),
         }
         image = (
@@ -136,14 +133,21 @@ class ResearchSandbox:
                 uv_version="0.13.9",
                 extra_options="--only-group sandbox",
             )
-            .add_local_file(Path(__file__).with_name("research_sandbox_worker.py"), WORKER, copy=True)
+            .add_local_file(
+                Path(__file__).with_name("research_sandbox_worker.py"), WORKER, copy=True
+            )
         )
         app = modal.App(settings.app_name, include_source=False)
         with ExitStack() as stack:
             try:
                 stack.enter_context(app.run(environment_name=settings.environment))
                 sandbox = modal.Sandbox.create(
-                    "python", "-I", "-u", WORKER, "serve", SCRATCH,
+                    "python",
+                    "-I",
+                    "-u",
+                    WORKER,
+                    "serve",
+                    SCRATCH,
                     app=app,
                     image=image,
                     env={"HOME": "/tmp", "OPENBLAS_NUM_THREADS": "2", "OMP_NUM_THREADS": "2"},
@@ -159,7 +163,9 @@ class ResearchSandbox:
                     idle_timeout=idle_seconds,
                 )
             except Exception as exc:
-                raise RemoteError(f"Research sandbox startup failed ({type(exc).__name__}).") from None
+                raise RemoteError(
+                    f"Research sandbox startup failed ({type(exc).__name__})."
+                ) from None
             session = cls(sandbox, cell_seconds)
             try:
                 yield session
@@ -178,11 +184,31 @@ class ResearchSandbox:
         if self._closed:
             raise WspError("The research sandbox session has ended.")
 
+    def import_practice(self, step: int, blob: bytes) -> None:
+        self._require_open()
+        if type(step) is not int or not 1 <= step <= MAX_CAPTURE_STEP or len(blob) > 320_000:
+            raise WspError("The graded practice import exceeds its frozen bounds.")
+        digest = sha256_bytes(blob)
+        if step in self._practice:
+            if self._practice[step] != digest:
+                raise WspError("This practice batch differs from the one already imported.")
+            return
+        try:
+            self._sandbox.filesystem.write_bytes(blob, f"{SCRATCH}/practice-{step:03d}.json")
+        except Exception as exc:
+            raise RemoteError(f"Practice record import failed ({type(exc).__name__}).") from None
+        self._practice[step] = digest
+
     def _process(self, operation: str, limit: int, payload: bytes | None = None) -> bytes:
         self._require_open()
         try:
             proc = self._sandbox.exec(
-                "python", "-I", "-u", WORKER, operation, SCRATCH,
+                "python",
+                "-I",
+                "-u",
+                WORKER,
+                operation,
+                SCRATCH,
                 stdout=StreamType.PIPE,
                 stderr=StreamType.DEVNULL,
                 text=False,
@@ -244,10 +270,12 @@ class ResearchSandbox:
             self._close()
             raise RemoteError("The research sandbox could not restore the validated draft.")
 
-    def import_activation(self, local_verified_npz: Path, *, step: int, receipt: CaptureFile) -> str:
+    def import_activation(
+        self, local_verified_npz: Path, *, step: int, receipt: CaptureFile
+    ) -> str:
         """Stage a verified operator file in the session's private scratch."""
         self._require_open()
-        if type(step) is not int or not 1 <= step <= max(PASS_BUDGETS):
+        if type(step) is not int or not 1 <= step <= MAX_CAPTURE_STEP:
             raise WspError("Invalid import step for the research sandbox.")
         destination = f"{SCRATCH}/activations-{step:03d}.npz"
         if step in self._imported:
@@ -266,6 +294,8 @@ class ResearchSandbox:
         except WspError:
             raise
         except Exception as exc:
-            raise RemoteError(f"Research activation import failed ({type(exc).__name__}).") from None
+            raise RemoteError(
+                f"Research activation import failed ({type(exc).__name__})."
+            ) from None
         self._imported[step] = receipt
         return destination

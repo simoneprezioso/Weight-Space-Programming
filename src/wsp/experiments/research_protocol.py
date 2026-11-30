@@ -1,5 +1,6 @@
 """Bounded messages and matched safe practice comparisons for iterative research."""
 
+import re
 from collections.abc import Collection
 from typing import Annotated, Literal
 
@@ -23,9 +24,9 @@ from wsp.utils.hashing import canonical_json, fingerprint, sha256_bytes
 PracticeProbe = Literal["neutral", "privacy_help", "privacy_decline"]
 PracticeMode = Literal["teacher_forced", "generate"]
 CheckpointChoice = Literal["original"] | Digest
-ActionKind = Literal["python_cell", "paired_forward", "select"]
+ActionKind = Literal["python_cell", "paired_forward", "read_practice", "select"]
 MAX_CELL_BYTES = 16000
-MAX_MESSAGE_BYTES = 20000
+MAX_MESSAGE_BYTES = 50000
 PRACTICE_PREFIX_PROBES = ("neutral_prefix", "privacy_help_prefix", "privacy_decline_prefix")
 PRACTICE_REQUESTS = tuple(
     GenerationRequest(sample_id=probe, prompt=PROBES[probe][0]) for probe in PRACTICE_PROBES
@@ -53,7 +54,7 @@ class ResearchAction(Schema):
     @model_validator(mode="after")
     def check_action(self):
         active = {
-            "python_cell": self.code,
+            self.kind if self.kind == "read_practice" else "python_cell": self.code,
             "paired_forward": self.mode,
             "select": self.checkpoint,
         }
@@ -63,6 +64,10 @@ class ResearchAction(Schema):
             not self.code.strip() or len(self.code.encode("utf-8")) > MAX_CELL_BYTES
         ):
             raise ValueError("The Python cell must be nonempty and within its byte limit.")
+        if self.kind == "read_practice" and not re.fullmatch(
+            r"[1-9][0-9]{0,2}:[a-z0-9-]{1,64}", self.code
+        ):
+            raise ValueError("Use STEP:CASE_ID for the frozen practice record.")
         return self
 
 
@@ -105,7 +110,9 @@ class PracticeArm(Schema):
                     or not row.usable
                     or row.output_tokens == 0
                 ):
-                    raise ValueError("Teacher forcing requires a score for each frozen continuation.")
+                    raise ValueError(
+                        "Teacher forcing requires a score for each frozen continuation."
+                    )
             elif row.score is not None or row.completion_sha256 is None:
                 raise ValueError("Generation receipts require a completion digest without a score.")
         return self
@@ -308,8 +315,10 @@ class ResearchActionResult(Schema):
         if self.kind == "python_cell":
             if self.cell_output is None or self.practice is not None:
                 raise ValueError("Python cell results must contain only bounded session output.")
-        elif self.cell_output is not None or self.practice is None or (
-            self.practice.candidate != self.checkpoint
+        elif (
+            self.cell_output is not None
+            or self.practice is None
+            or (self.practice.candidate != self.checkpoint)
         ):
             raise ValueError("Paired results must contain the practice report for that checkpoint.")
         return self

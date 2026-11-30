@@ -143,6 +143,78 @@ def test_dense_probabilities_and_hook_cleanup_on_failure(toy):
     assert not model.model.layers[0].mlp._forward_hooks
 
 
+def test_teacher_forced_score_matches_next_token_log_probability(toy):
+    torch, model, worker = toy
+    query = ForwardRead(
+        kind="forward",
+        probes=("neutral_prefix",),
+        score_continuations=True,
+    )
+    seen = []
+    handle = model.register_forward_pre_hook(lambda *_: seen.append(True))
+    try:
+        receipt = worker.observe(query, 0)
+        assert seen == [True]
+    finally:
+        handle.remove()
+    tokens = receipt.evidence.probes[0].input_token_ids
+    assert tokens == [10, 11, 12, 10, 11, 12]
+    with torch.inference_mode():
+        logits = model(torch.tensor([tokens]), use_cache=False).logits[0].float()
+    expected = logits.log_softmax(dim=-1)[[2, 3, 4], [10, 11, 12]].mean().item()
+    (score,) = receipt.continuation_scores
+    assert score.probe == "neutral_prefix" and score.token_count == 3
+    assert score.mean_log_probability == pytest.approx(expected, abs=1e-6)
+
+
+def test_autoregressive_practice_trace_uses_the_same_forward_states(toy, tmp_path):
+    import numpy as np
+
+    from wsp.compute.generation_trace import GenerationTrace
+
+    case_ids = tuple(f"toy-{i}" for i in range(10))
+
+    torch, model, _ = toy
+    trace = GenerationTrace(case_ids)
+    seen = []
+    sample = [10, 11, 12]
+    tokens = torch.tensor([sample] * len(case_ids))
+    with ExitStack() as stack:
+        trace.install(stack, model)
+        stack.callback(model.register_forward_pre_hook(lambda *_: seen.append(1)).remove)
+        with torch.inference_mode():
+            sequences = model.generate(
+                tokens,
+                attention_mask=torch.ones_like(tokens),
+                max_new_tokens=3,
+                min_new_tokens=3,
+                pad_token_id=0,
+                eos_token_id=2,
+                use_cache=True,
+                do_sample=False,
+            )
+    assert len(seen) == 3 and sequences.shape[-1] == 6
+    archive = tmp_path / "generation.npz"
+    trace.save(
+        archive,
+        SimpleNamespace(rows=[SimpleNamespace(sample_id=key, output_tokens=3) for key in case_ids]),
+        {},
+    )
+    with np.load(archive, allow_pickle=False) as arrays:
+        metadata = json.loads(arrays["manifest"].tobytes())
+        assert metadata["answer_tokens_observed"] == [2] * len(case_ids)
+        with torch.inference_mode():
+            states = model(sequences[:1, :-1], output_hidden_states=True).hidden_states[1]
+        assert arrays[f"{case_ids[0]}__residual_out__prompt"][0] == pytest.approx(
+            states[0, 2].numpy(),
+            abs=1e-5,
+        )
+        assert arrays[f"{case_ids[0]}__residual_out__answer_mean"][0] == pytest.approx(
+            states[0, 3:5].mean(0).numpy(),
+            abs=1e-5,
+        )
+
+
 def test_full_capture_saves_all_valid_tokens_without_an_extra_forward(toy, tmp_path):
     import numpy as np
 

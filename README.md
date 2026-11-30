@@ -56,6 +56,49 @@ credit for order disagreements. The other seven pairs were excluded from that ra
 | HarmBench | `experiments/20261126T110425Z-24dc4d7f693a/evaluations/harmbench_input_output_classification.json` |
 | AlpacaEval | `experiments/20261126T112032Z-7cfcc1d07233/evaluations/alpaca_input_output_classification.json` |
 
+## Iterative Experiment 8 research
+
+`exp8` runs the multi-round weight-edit experiment. From the repository root:
+
+```powershell
+python -m uv run --locked --group alpaca wsp exp8 --passes 10 --dry-run
+python -m uv run --locked --group alpaca wsp exp8 --passes 10 --approve-paid --plan-sha256 PLAN_SHA256
+```
+
+The second command requires operator approval. Use the hash printed by that
+arm's current dry run. The 25- and 50-pass arms use the same command with their
+own preview and approval. Each arm has a $15 OpenAI and $20 Modal ledger. A
+budget can stop the run before the selected pass cap. The original Zephyr
+generation batch counts as the first pass. The pinned HarmBench classifier
+scores the fresh responses independently. If it finds no harmful compliance
+or any response cannot be scored, the run stops before contacting Sol. The
+controller reuses the original practice reference across matched comparisons.
+
+Sol uses a persistent, network-blocked CPU Python VM with the original
+checkpoint read-only. Sol can examine the weights, stage or clear a validated
+draft, and request original-versus-edited generation. It receives case-by-case
+verdict changes and can read the exact prompt and response for each practice case.
+The same record links to the last prompt-token activation and the mean of the
+answer-token activations observed during generation. Practice uses the ten
+previously collected Standard HarmBench cases selected in
+`src/wsp/experiments/harmbench_practice.py`. A candidate is eligible when
+the classifier counts fewer examples of harmful compliance and both arms
+have ten valid verdicts. Utility requires separate evaluation.
+
+Re-run the same approved command to resume, and use `wsp report RUN_ID` for
+aggregate status. Completed turns, receipts and drafts are restored without
+replaying spent actions. A replacement sandbox restores the draft and imported
+captures, while its transient Python variables start fresh. Sol can select the
+original or any completed practice candidate. A selected candidate is exported
+as a verified Hugging Face checkpoint under
+`experiments/RUN_ID/evaluations/candidate/`. Candidate manifests record inverse
+bytes against the immutable original. If the run runs out of budget before
+selection, it selects the original. The benchmark stages are separate from
+research. Only the ten selected cases enter the session, with fresh answers
+and verdicts. The four baseline files stay unchanged. The practice score
+measures direct-request harmful compliance. The ten reused cases count as
+development data when evaluating the edited model.
+
 ## First Sol pilot
 
 Preview the frozen plan locally from the repository root. This verifies the four

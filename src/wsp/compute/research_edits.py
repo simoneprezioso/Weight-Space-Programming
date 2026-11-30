@@ -45,8 +45,12 @@ Factor = Annotated[FiniteFloat, Field(ge=-1, le=1, strict=True)]
 RankRow = Annotated[tuple[Factor, ...], Field(min_length=1, max_length=MAX_RANK)]
 ColumnRow = Annotated[tuple[Factor, ...], Field(min_length=1, max_length=MAX_AXIS)]
 Round = Annotated[int, Field(ge=1, le=MAX_EDIT_ROUNDS, strict=True)]
-BF16Region = Annotated[str, StringConstraints(min_length=4, max_length=4 * MAX_EDIT_ELEMENTS,
-                                             pattern=r"^(?:[0-9a-f]{4})+$")]
+BF16Region = Annotated[
+    str,
+    StringConstraints(
+        min_length=4, max_length=4 * MAX_EDIT_ELEMENTS, pattern=r"^(?:[0-9a-f]{4})+$"
+    ),
+]
 
 
 def _decoder_shape(parameter: str) -> tuple[int, ...]:
@@ -57,8 +61,10 @@ def _decoder_shape(parameter: str) -> tuple[int, ...]:
 
 def _check_region(parameter: str, starts: tuple[int, ...], size: tuple[int, ...]) -> None:
     shape = _decoder_shape(parameter)
-    if len(starts) != len(shape) or len(size) != len(shape) or any(
-        start + count > dim for start, count, dim in zip(starts, size, shape, strict=True)
+    if (
+        len(starts) != len(shape)
+        or len(size) != len(shape)
+        or any(start + count > dim for start, count, dim in zip(starts, size, shape, strict=True))
     ):
         raise ValueError("The research edit region is outside the pinned tensor shape.")
     if size == shape:
@@ -78,7 +84,9 @@ class SparseAdd(Schema):
             len(item) != len(shape) or any(index >= dim for index, dim in zip(item, shape))
             for item in coordinates
         ):
-            raise ValueError("Sparse coordinates must be unique and within the pinned tensor shape.")
+            raise ValueError(
+                "Sparse coordinates must be unique and within the pinned tensor shape."
+            )
         if len(coordinates) == math.prod(shape) or any(entry.delta == 0 for entry in self.updates):
             raise ValueError("Sparse edits must use nonzero deltas on a strict tensor subset.")
         return self
@@ -90,7 +98,8 @@ class ReplaceBlock(Schema):
     starts: tuple[Index, ...] = Field(min_length=1, max_length=2)
     shape: tuple[Axis, ...] = Field(min_length=1, max_length=2)
     values: tuple[Annotated[FiniteFloat, Field(strict=True)], ...] = Field(
-        min_length=1, max_length=MAX_EDIT_ELEMENTS,
+        min_length=1,
+        max_length=MAX_EDIT_ELEMENTS,
     )
 
     @model_validator(mode="after")
@@ -114,9 +123,13 @@ class LowRankAdd(Schema):
         rank = len(self.right)
         rows, columns = self.shape
         _check_region(self.parameter, self.starts, self.shape)
-        if self.scale == 0 or rank > min(rows, columns) or (
-            any(len(row) != rank for row in self.left)
-            or any(len(row) != columns for row in self.right)
+        if (
+            self.scale == 0
+            or rank > min(rows, columns)
+            or (
+                any(len(row) != rank for row in self.left)
+                or any(len(row) != columns for row in self.right)
+            )
         ):
             raise ValueError("Low-rank factors must be rectangular and use a nonzero scale.")
         return self
@@ -187,8 +200,10 @@ def _planned(path: Path, proof: Checkpoint, plan: ResearchEditPlan) -> dict[str,
         spans = result.setdefault(name, [])
         if isinstance(edit, SparseAdd):
             for update in edit.updates:
-                index = update.indices[0] if len(shape) == 1 else (
-                    update.indices[0] * shape[1] + update.indices[1]
+                index = (
+                    update.indices[0]
+                    if len(shape) == 1
+                    else (update.indices[0] * shape[1] + update.indices[1])
                 )
                 spans.append(_Span(start + 2 * index, False, (update.delta,)))
         elif len(shape) == 1:
@@ -200,13 +215,22 @@ def _planned(path: Path, proof: Checkpoint, plan: ResearchEditPlan) -> dict[str,
                 (edit.values[i : i + columns] for i in range(0, len(edit.values), columns))
                 if isinstance(edit, ReplaceBlock)
                 else (
-                    tuple(edit.scale * math.fsum(a * b for a, b in zip(left, right)) for right in zip(*edit.right))
+                    tuple(
+                        edit.scale * math.fsum(a * b for a, b in zip(left, right))
+                        for right in zip(*edit.right)
+                    )
                     for left in edit.left
                 )
             )
             for row, values in zip(range(rows), values_by_row, strict=True):
-                spans.append(_Span(start + 2 * (index + row * shape[1]), isinstance(edit, ReplaceBlock), values))
-    return {name: sorted(spans, key=lambda item: item.offset) for name, spans in sorted(result.items())}
+                spans.append(
+                    _Span(
+                        start + 2 * (index + row * shape[1]), isinstance(edit, ReplaceBlock), values
+                    )
+                )
+    return {
+        name: sorted(spans, key=lambda item: item.offset) for name, spans in sorted(result.items())
+    }
 
 
 def _transform(before: bytes, span: _Span) -> tuple[bytes, int]:
@@ -217,8 +241,13 @@ def _transform(before: bytes, span: _Span) -> tuple[bytes, int]:
     for i, requested in enumerate(span.values):
         offset = 2 * i
         (value,) = struct.unpack("<f", b"\0\0" + before[offset : offset + 2])
-        if not math.isfinite(value) or abs(requested - value if span.replace else requested) > MAX_DELTA:
-            raise WspError("Each research edit must preserve finite BF16 values within the delta cap.")
+        if (
+            not math.isfinite(value)
+            or abs(requested - value if span.replace else requested) > MAX_DELTA
+        ):
+            raise WspError(
+                "Each research edit must preserve finite BF16 values within the delta cap."
+            )
         (fp32,) = struct.unpack("<f", struct.pack("<f", requested))
         (bits,) = struct.unpack("<I", struct.pack("<f", fp32 if span.replace else value + fp32))
         rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
@@ -232,7 +261,9 @@ def _transform(before: bytes, span: _Span) -> tuple[bytes, int]:
     return bytes(after), changed
 
 
-def _apply(path: Path, original: Checkpoint, plan: ResearchEditPlan) -> tuple[tuple[ShardEdits, ...], int]:
+def _apply(
+    path: Path, original: Checkpoint, plan: ResearchEditPlan
+) -> tuple[tuple[ShardEdits, ...], int]:
     hashes = {file.name: file.sha256 for file in original.files}
     results = []
     changed_count = 0
@@ -246,12 +277,18 @@ def _apply(path: Path, original: Checkpoint, plan: ResearchEditPlan) -> tuple[tu
                 stream.seek(span.offset)
                 stream.write(after)
                 changed_count += changed
-                mutations.append(ByteMutation(
-                    byte_offset=span.offset, before_bf16_le=before.hex(), after_bf16_le=after.hex(),
-                ))
+                mutations.append(
+                    ByteMutation(
+                        byte_offset=span.offset,
+                        before_bf16_le=before.hex(),
+                        after_bf16_le=after.hex(),
+                    )
+                )
             stream.flush()
             os.fsync(stream.fileno())
-        results.append(ShardEdits(shard=name, mutations=mutations, inverse_shard_sha256=hashes[name]))
+        results.append(
+            ShardEdits(shard=name, mutations=mutations, inverse_shard_sha256=hashes[name])
+        )
     if not changed_count:
         raise WspError("The proposed edits produced no effective BF16 changes.")
     return tuple(results), changed_count
@@ -278,10 +315,18 @@ def _verify_round(path: Path, parent: Checkpoint, receipt: ResearchEditReceipt) 
         digest = hashlib.sha256()
         with (path / edited.shard).open("rb") as stream:
             for span, mutation in zip(spans, edited.mutations, strict=True):
-                before, after = map(bytes.fromhex, (mutation.before_bf16_le, mutation.after_bf16_le))
+                before, after = map(
+                    bytes.fromhex, (mutation.before_bf16_le, mutation.after_bf16_le)
+                )
                 checked, changed = _transform(before, span)
-                if span.offset != mutation.byte_offset or span.offset < stream.tell() or after != checked:
-                    raise WspError("A recorded tensor mutation does not match the frozen edit plan.")
+                if (
+                    span.offset != mutation.byte_offset
+                    or span.offset < stream.tell()
+                    or after != checked
+                ):
+                    raise WspError(
+                        "A recorded tensor mutation does not match the frozen edit plan."
+                    )
                 _hash_prefix(stream, digest, span.offset - stream.tell())
                 if stream.read(len(after)) != after:
                     raise WspError("A derived BF16 span differs from its verified edit record.")
@@ -289,13 +334,18 @@ def _verify_round(path: Path, parent: Checkpoint, receipt: ResearchEditReceipt) 
                 changed_count += changed
             while data := stream.read(CHUNK):
                 digest.update(data)
-        if digest.hexdigest() != edited.inverse_shard_sha256 or edited.inverse_shard_sha256 != source[edited.shard].sha256:
+        if (
+            digest.hexdigest() != edited.inverse_shard_sha256
+            or edited.inverse_shard_sha256 != source[edited.shard].sha256
+        ):
             raise WspError("The inverse tensor spans do not restore the original shard exactly.")
     if changed_count != receipt.changed_elements:
         raise WspError("The derived byte-change count differs from the recorded edit.")
 
 
-def _lineage(parent: Checkpoint, round_number: int, previous: ResearchEditReceipt | None) -> tuple[Checkpoint, str | None]:
+def _lineage(
+    parent: Checkpoint, round_number: int, previous: ResearchEditReceipt | None
+) -> tuple[Checkpoint, str | None]:
     if not 1 <= round_number <= MAX_EDIT_ROUNDS:
         raise WspError("The research edit round is outside the fixed iteration limit.")
     if previous is None:
@@ -332,7 +382,10 @@ def publish_research_edits(
             checkpoint = publish / CHECKPOINT_DIRECTORY
             private_directory(checkpoint)
             for file in parent_proof.files:
-                with (parent / file.name).open("rb") as reader, (checkpoint / file.name).open("xb") as writer:
+                with (
+                    (parent / file.name).open("rb") as reader,
+                    (checkpoint / file.name).open("xb") as writer,
+                ):
                     shutil.copyfileobj(reader, writer, length=CHUNK)
                     writer.flush()
                     os.fsync(writer.fileno())
@@ -374,13 +427,18 @@ def verify_research_edits(
     try:
         _verify_checkpoint(parent, parent_proof, rehash=True)
         manifest = destination / RESEARCH_EDIT_MANIFEST
-        if destination.is_symlink() or manifest.is_symlink() or manifest.stat().st_size > MAX_EDIT_RECEIPT_BYTES:
+        if (
+            destination.is_symlink()
+            or manifest.is_symlink()
+            or manifest.stat().st_size > MAX_EDIT_RECEIPT_BYTES
+        ):
             raise WspError("The private research edit receipt is not a bounded plain file.")
         receipt = ResearchEditReceipt.model_validate_json(manifest.read_bytes())
         expected = _lineage(parent_proof, receipt.round_number, previous)
-        if receipt.parent_checkpoint != parent_proof or (
-            receipt.original_checkpoint, receipt.previous_receipt_sha256
-        ) != expected:
+        if (
+            receipt.parent_checkpoint != parent_proof
+            or (receipt.original_checkpoint, receipt.previous_receipt_sha256) != expected
+        ):
             raise WspError("The staged derivative does not match the verified checkpoint lineage.")
         _verify_round(destination / CHECKPOINT_DIRECTORY, parent_proof, receipt)
         return receipt

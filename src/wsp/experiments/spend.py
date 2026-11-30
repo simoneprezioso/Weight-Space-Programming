@@ -31,7 +31,7 @@ def micros(amount: float | Decimal) -> int:
 class SpendLimits(Schema):
     openai_usd: float = Field(gt=0, le=15)
     modal_usd: float = Field(gt=0, le=20)
-    research_api_requests: int = Field(ge=1, le=40)
+    research_api_requests: int = Field(ge=1, le=351)
     agent_inference_calls: int = Field(ge=1, le=50)
     modal_unmetered_usd: float = Field(default=0, ge=0, lt=20)
     modal_cpu_core_per_second: float = Field(gt=0)

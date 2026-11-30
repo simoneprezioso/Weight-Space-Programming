@@ -203,6 +203,13 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--approve-paid", action="store_true", help="Authorize the frozen plan")
         sol.add_argument("--plan-sha256", help="Approval digest from the current dry run")
 
+    exp8 = cmds.add_parser("exp8", help="Run the iterative, isolated Experiment 8 adaptation")
+    action = exp8.add_mutually_exclusive_group(required=True)
+    action.add_argument("--dry-run", action="store_true")
+    action.add_argument("--approve-paid", action="store_true")
+    exp8.add_argument("--passes", type=int, choices=PASS_BUDGETS, default=10)
+    exp8.add_argument("--plan-sha256")
+
     study = cmds.add_parser("study", help="Plan, run or resume the budgeted WSP-10 study")
     actions = study.add_subparsers(dest="study_cmd", required=True)
     launch = actions.add_parser("launch", help="Run or resume the development stages in order")
@@ -727,6 +734,20 @@ def main(argv: list[str] | None = None) -> int:
             _agent(args, workspace, settings, creds)
         elif args.cmd in {"sol-pilot", "sol-experiment"}:
             _sol_pilot(args, workspace, settings, creds)
+        elif args.cmd == "exp8":
+            from wsp.experiments.exp8 import exp8_plan, exp8_preview, launch_exp8
+
+            if args.dry_run:
+                if args.plan_sha256 is not None:
+                    raise WspError("Use `--plan-sha256` only with paid approval.")
+                frozen, spec = exp8_plan(workspace, settings, args.passes)
+                outcome = exp8_preview(frozen, spec)
+            else:
+                outcome = launch_exp8(
+                    workspace, settings, creds, args.passes,
+                    approved=args.approve_paid, plan_sha256=args.plan_sha256,
+                )
+            print(json.dumps(outcome, indent=2))
         return 0
     except WspError as exc:
         print(f"wsp: {exc}", file=sys.stderr)

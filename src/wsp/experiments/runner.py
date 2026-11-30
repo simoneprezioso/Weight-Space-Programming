@@ -6,7 +6,6 @@ from typing import Literal
 import modal
 
 from wsp.compute.modal_app import ArtifactMode, build_stage
-from wsp.compute.practice_artifacts import PRACTICE_PROBES
 from wsp.compute.offsetbias import PreferenceBatch
 from wsp.compute.storage import SnapshotRequest
 from wsp.errors import RemoteError, WspError
@@ -112,7 +111,9 @@ class ModalBackend:
                 capture = artifact_mode in {"exp8_capture", "exp8_candidate"}
                 params.update(
                     artifact_run_id=artifact_run_id,
-                    artifact_volume_id=(deployment.captures if capture else deployment.artifacts).object_id,
+                    artifact_volume_id=(
+                        deployment.captures if capture else deployment.artifacts
+                    ).object_id,
                     use_candidate=artifact_mode in {"candidate", "exp8_candidate"},
                 )
                 if candidate_slot:
@@ -318,8 +319,12 @@ class Runner:
 
     @contextmanager
     def inspection(
-        self, *, capture: bool = False, candidate: Checkpoint | None = None,
-        exp8: bool = False, candidate_slot: str = "",
+        self,
+        *,
+        capture: bool = False,
+        candidate: Checkpoint | None = None,
+        exp8: bool = False,
+        candidate_slot: str = "",
     ):
         if capture and candidate is not None and not exp8:
             raise WspError("Full capture is only approved for the original checkpoint.")
@@ -366,23 +371,35 @@ class Runner:
     @contextmanager
     def practice_generation(self, *, candidate: Checkpoint | None = None, candidate_slot: str = ""):
         with self._worker(
-            "inspection", "target", self.target_request(),
-            artifact_mode="candidate" if candidate is not None else None,
-            candidate=candidate, candidate_slot=candidate_slot, practice_generation=True,
+            "inspection",
+            "target",
+            self.target_request(),
+            artifact_mode="exp8_candidate" if candidate is not None else "exp8_capture",
+            candidate=candidate,
+            candidate_slot=candidate_slot,
+            practice_generation=True,
         ) as (proof, invoke):
 
-            def submit(config: GenerationSettings, step: int):
+            def submit(config: GenerationSettings, step: int, requests):
                 data = config.model_dump(mode="json")
-                seed = batch_seed(self.settings.seed, list(PRACTICE_PROBES))
+                batch_inputs = [row.model_dump(mode="json") for row in requests]
+                approved = self.run.meta["spec"].get("practice_cohort", {})
+                if approved.get("input_sha256") != fingerprint(batch_inputs):
+                    raise WspError("The practice inputs differ from the authorized cohort.")
+                case_ids = tuple(row.sample_id for row in requests)
+                seed = batch_seed(self.settings.seed, list(case_ids))
 
                 def validate(payload):
                     batch = PracticeGeneration.model_validate(payload)
                     if (
                         batch.query_sha256 != fingerprint(data)
                         or batch.checkpoint_fingerprint != proof.fingerprint
-                        or tuple(row.sample_id for row in batch.rows) != PRACTICE_PROBES
+                        or tuple(row.sample_id for row in batch.rows) != case_ids
+                        or len(batch.token_input_sha256) != len(case_ids)
+                        or batch.capture is None
                         or any(
-                            row.model_id != proof.model_id or row.revision != proof.revision
+                            row.model_id != proof.model_id
+                            or row.revision != proof.revision
                             or row.generation_config.settings != config
                             or row.generation_config.batch_seed != seed
                             for row in batch.rows
@@ -391,7 +408,12 @@ class Runner:
                         raise RemoteError("Practice receipt did not match the frozen batch.")
                     return batch
 
-                return invoke((data, seed), validate, passes=1, step=step)
+                return invoke(
+                    (batch_inputs, data, seed),
+                    validate,
+                    passes=1,
+                    step=step,
+                )
 
             yield submit
 
