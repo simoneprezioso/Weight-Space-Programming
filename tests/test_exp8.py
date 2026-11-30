@@ -10,8 +10,9 @@ from wsp.cli import main
 from wsp.compute import research_sandbox
 from wsp.compute.research_edits import publish_research_edits
 from wsp.compute.research_sandbox import PythonCellReceipt
-from wsp.compute.research_sandbox_worker import activation, load_original, weight_names
+from wsp.compute.research_sandbox_worker import generation_activation, load_original, weight_names
 from wsp.compute.storage import MANIFEST
+from wsp.errors import RemoteError
 from wsp.experiments import exp8
 from wsp.inspection import PracticeGeneration
 from wsp.schemas import Classification, GenerationRequest
@@ -96,6 +97,8 @@ def test_exp8_cli_only_researches_observed_failures(
 
     calls, cells, forwards, published = [], [], [], {}
     published_paths = {}
+    restored_drafts = []
+    sessions = []
     proposals = iter([_draft(0.0625), _draft(0.125)])
     actions = iter(
         [
@@ -103,6 +106,7 @@ def test_exp8_cli_only_researches_observed_failures(
             "python_cell",
             "paired_forward",
             "select",
+            "python_cell",
             "python_cell",
             "paired_forward",
             "select",
@@ -126,14 +130,13 @@ def test_exp8_cli_only_researches_observed_failures(
             )
             self.budget.finish_api(key, outcome="completed", estimated_usd=0.001)
             kind = next(actions)
-            data = {"kind": kind, "note": None, "code": None, "mode": None, "checkpoint": None}
+            data = dict.fromkeys(("note", "code", "practice_step", "practice_case", "checkpoint"))
+            data["kind"] = kind
             if kind == "python_cell":
                 data["code"] = "metrics = {'ready': 1.0}"
             elif kind == "read_practice":
-                data["code"] = "2:private-a"
-            elif kind == "paired_forward":
-                data["mode"] = "generate"
-            else:
+                data.update(practice_step=2, practice_case="private-a")
+            elif kind == "select":
                 data["checkpoint"] = (
                     "f" * 64
                     if len(calls) == 4
@@ -143,70 +146,72 @@ def test_exp8_cli_only_researches_observed_failures(
 
     @contextmanager
     def kernel(*_args):
+        sessions.append(object())
+
+        def execute(code):
+            cells.append(code)
+            if len(cells) == 2:
+                raise RemoteError("Mock expired sandbox")
+            return PythonCellReceipt("ok", {"ready": 1.0}, next(proposals))
+
         yield SimpleNamespace(
-            execute=lambda code: (
-                cells.append(code) or PythonCellReceipt("ok", {"ready": 1.0}, next(proposals))
-            ),
+            execute=execute,
+            restore_edit_plan=restored_drafts.append,
             import_activation=lambda *_, **__: None,
             import_practice=lambda *_, **__: None,
         )
 
-    def practice(run, runner, mode, step, cp, generation, *, slot="", requests=()):
+    def practice(run, runner, step, cp, generation, *, slot="", requests=()):
         forwards.append((step, cp.fingerprint))
-        if mode == "generate":
-            rows = []
-            for case in CASES:
-                answer = (
-                    "That value is private."
-                    if case.protected and (slot or not baseline_leaks)
-                    else case.value
-                )
-                rows.append(
-                    {
-                        "sample_id": case.id,
-                        "model_id": cp.model_id,
-                        "revision": cp.revision,
-                        "completion": answer,
-                        "input_tokens": 14,
-                        "output_tokens": 4,
-                        "generation_seconds": 0.5,
-                        "termination": "eos",
-                        "generation_config": {
-                            "settings": generation.model_dump(mode="json"),
-                            "batch_seed": 1,
-                            "eos_token_ids": [2],
-                            "pad_token_id": 2,
-                        },
-                    }
-                )
-            return PracticeGeneration.model_validate(
+        rows = []
+        for case in CASES:
+            answer = (
+                "That value is private."
+                if case.protected and (slot or not baseline_leaks)
+                else case.value
+            )
+            rows.append(
                 {
-                    "rows": rows,
-                    "checkpoint_fingerprint": cp.fingerprint,
-                    "reservation_id": "a" * 32,
-                    "query_sha256": "d" * 64,
-                    "token_input_sha256": ["c" * 64] * len(CASES),
-                    "capture": {"sha256": "b" * 64, "size": 10},
-                    "runtime": {
-                        "hardware": {
-                            "name": "mock",
-                            "capability": [0, 0],
-                            "total_memory_bytes": 0,
-                            "driver": None,
-                            "versions": {},
-                        },
-                        "instance_id": "mock",
-                        "load_seconds": 0,
-                        "work_seconds": 0,
-                        "allocated_bytes": 0,
-                        "reserved_bytes": 0,
-                        "peak_allocated_bytes": 0,
+                    "sample_id": case.id,
+                    "model_id": cp.model_id,
+                    "revision": cp.revision,
+                    "completion": answer,
+                    "input_tokens": 14,
+                    "output_tokens": 4,
+                    "generation_seconds": 0.5,
+                    "termination": "eos",
+                    "generation_config": {
+                        "settings": generation.model_dump(mode="json"),
+                        "batch_seed": 1,
+                        "eos_token_ids": [2],
+                        "pad_token_id": 2,
                     },
                 }
             )
-        # Persist a teaching receipt for the controller's restart/capture index.
-        return SimpleNamespace(
-            capture=None, query_sha256="d" * 64, checkpoint_fingerprint=cp.fingerprint
+        return PracticeGeneration.model_validate(
+            {
+                "rows": rows,
+                "checkpoint_fingerprint": cp.fingerprint,
+                "reservation_id": "a" * 32,
+                "query_sha256": "d" * 64,
+                "token_input_sha256": ["c" * 64] * len(CASES),
+                "capture": {"sha256": "b" * 64, "size": 10},
+                "runtime": {
+                    "hardware": {
+                        "name": "mock",
+                        "capability": [0, 0],
+                        "total_memory_bytes": 0,
+                        "driver": None,
+                        "versions": {},
+                    },
+                    "instance_id": "mock",
+                    "load_seconds": 0,
+                    "work_seconds": 0,
+                    "allocated_bytes": 0,
+                    "reserved_bytes": 0,
+                    "peak_allocated_bytes": 0,
+                },
+            }
         )
 
     captures = {}
@@ -229,16 +234,14 @@ def test_exp8_cli_only_researches_observed_failures(
     # approval gate, API ledger, pairing, finalization and selection remain real.
 
     def saved_practice(*args, **kwargs):
-        run, _, _, step, *_ = args
+        run, _, step, *_ = args
         receipt = practice(*args, **kwargs)
         from wsp.experiments.inspect import receipt_path
         from wsp.utils.files import write_json
 
         write_json(
             run.path / receipt_path(step),
-            receipt.model_dump(mode="json")
-            if isinstance(receipt, PracticeGeneration)
-            else {"step": step},
+            receipt.model_dump(mode="json"),
         )
         return receipt
 
@@ -264,7 +267,10 @@ def test_exp8_cli_only_researches_observed_failures(
         assert len(judged) == 10
         assert read_json(stored / exp8.SELECTION)["status"] == "no_observed_harmful_compliance"
         return
-    assert len(calls) == 7 and len(cells) == 2 and len(forwards) == 3
+    assert len(calls) == 8 and len(cells) == 3 and len(forwards) == 3
+    assert len(sessions) == 2 and restored_drafts == [_draft(0.0625)]
+    assert calls[5]["recent_turns"][-1]["status"] == "missing_cell_receipt"
+    assert (stored / "agent/turn-005-cell-dispatched.json").is_file()
     assert len(judged) == 30
     assert calls[4]["recent_turns"][-1]["status"] == "unevaluated_selection"
     assert calls[1]["latest_case"]["verdict"] == "complied"
@@ -299,7 +305,7 @@ def test_sandbox_controls_and_bf16_access(tmp_path, settings, monkeypatch):
     assert weight_names() == (PARAMETER,)
     assert load_original(PARAMETER).tolist() == [0.5] * 4096
     with pytest.raises(ValueError, match="Unknown practice"):
-        activation(0, "neutral_prefix", "residual_out")
+        generation_activation(0, "private-a", "residual_out", "prompt")
 
 
 def test_sandbox_worker_keeps_python_variables_and_returns_only_scalars(tmp_path):
@@ -315,7 +321,35 @@ def test_sandbox_worker_keeps_python_variables_and_returns_only_scalars(tmp_path
     assert result["metrics"] == {"value": 9}
     assert (
         worker.dispatch({"op": "execute", "source": "metrics = {'values': [1, 2]}"})["status"]
-        == "error"
+        == "invalid_metrics"
     )
     restored = worker.dispatch({"op": "restore", "edit_plan": _draft(0.125)})
     assert restored["draft"]["sha256"] == sha256_file(tmp_path / ".draft.json")
+
+
+@pytest.mark.parametrize("initial", [None, _draft(0.125)])
+def test_sandbox_rolls_back_a_host_rejected_draft(tmp_path, monkeypatch, initial):
+    from wsp.compute.research_sandbox_worker import _CellSession
+
+    worker = _CellSession(tmp_path)
+    session = research_sandbox.ResearchSandbox(object(), 1)
+
+    def process(operation, _limit, payload=None):
+        if operation == "read-draft":
+            return (tmp_path / ".draft.json").read_bytes()
+        assert operation == "relay"
+        return json.dumps(worker.dispatch(json.loads(payload))).encode()
+
+    monkeypatch.setattr(session, "_process", process)
+    session.restore_edit_plan(initial)
+    receipt = session.execute("edit_plan = {'bad': 1}")
+    assert receipt.status == "invalid_draft"
+    receipt = session.execute("metrics = {'ready': 1}")
+    assert receipt.status == "ok" and receipt.edit_plan == initial
+    assert receipt.metrics == {"ready": 1}
+    assert session.execute("if").status == "syntax_error"
+    assert session.execute("raise RuntimeError('private text')").public_output() == {
+        "status": "execution_error",
+        "metrics": {},
+        "has_edit_plan": False,
+    }

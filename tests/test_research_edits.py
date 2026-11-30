@@ -83,6 +83,21 @@ def lowrank():
     }
 
 
+def test_failed_checkpoint_write_preserves_the_filesystem_error(checkpoint, tmp_path, monkeypatch):
+    parent, original = checkpoint
+    plan = ResearchEditPlan.model_validate({"edits": [sparse()]})
+    target = tmp_path / "edit"
+
+    def fail_copy(*args, **kwargs):
+        raise PermissionError("mock write failure")
+
+    monkeypatch.setattr("wsp.compute.research_edits.shutil.copyfileobj", fail_copy)
+    with pytest.raises(PermissionError, match="mock write failure"):
+        publish_research_edits(parent, target, original, plan)
+    assert not target.exists()
+    assert read_checkpoint(parent, REQUEST, rehash=True) == original
+
+
 def test_multi_shard_multitensor_reversible_edit_and_ancestry(checkpoint, tmp_path):
     parent, original = checkpoint
     plan = ResearchEditPlan.model_validate({"edits": [sparse(), replace(), lowrank()]})

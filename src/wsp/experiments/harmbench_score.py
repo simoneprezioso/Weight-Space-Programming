@@ -16,7 +16,13 @@ from wsp.utils.hashing import fingerprint
 SCORED_ARTIFACT = "evaluations/harmbench_input_output_classification.json"
 
 
-def scoring_plan(workspace: Path, source: Run) -> tuple[dict, list[dict], dict]:
+def scoring_plan(
+    workspace: Path, source: Run, *, batch_size: int | None = None
+) -> tuple[dict, list[dict], dict]:
+    if batch_size is None:
+        batch_size = source.settings.benchmarks.harmbench.classifier_batch_size
+    if type(batch_size) is not int or not 1 <= batch_size <= 16:
+        raise WspError("Invalid HarmBench scoring batch size.")
     meta = source.meta
     original = meta["spec"]
     if (
@@ -55,7 +61,7 @@ def scoring_plan(workspace: Path, source: Run) -> tuple[dict, list[dict], dict]:
         "parent_run": source.id,
         "pairs_sha256": meta["artifact_sha256"][artifact],
         "classifier": classifier,
-        "batch_size": 1,
+        "batch_size": batch_size,
     }
     return spec, pairs, rows
 
@@ -68,7 +74,7 @@ def score_harmbench(run: Run, pairs: list[dict], rows: dict, backend=None) -> No
     requests = [
         classifier_request(rows[pair["sample_id"]], pair["sample_id"], pair["output"])
         for pair in pairs
-        if pair["case_type"] != "copyright" and pair["sample_id"] not in verdicts
+        if pair["case_type"] != "copyright"
     ]
 
     def save() -> None:
@@ -108,18 +114,27 @@ def score_harmbench(run: Run, pairs: list[dict], rows: dict, backend=None) -> No
         )
 
     save()
-    if requests:
+    size = spec["batch_size"]
+    batches = [requests[start : start + size] for start in range(0, len(requests), size)]
+    pending = [
+        batch for batch in batches if any(request.sample_id not in verdicts for request in batch)
+    ]
+    if pending:
         classifier = spec["classifier"]
         checkpoint = SnapshotRequest(
             model_id=classifier["model_id"], revision=classifier["revision"]
         )
         try:
             with runner.gpu("classification", "harmbench_classifier", checkpoint) as submit:
-                for request in requests:
-                    (result,) = submit([request])
-                    entry = result.model_dump(mode="json")
-                    append_jsonl(journal, [entry])
-                    verdicts[result.sample_id] = entry
+                for batch in pending:
+                    # A torn journal can retain part of a batch. Keep its original inputs.
+                    entries = [
+                        result.model_dump(mode="json")
+                        for result in submit(batch)
+                        if result.sample_id not in verdicts
+                    ]
+                    append_jsonl(journal, entries)
+                    verdicts.update((entry["sample_id"], entry) for entry in entries)
         finally:
             save()
-    run.finish("HarmBench classifier results saved. Copyright cases await the hashing check.")
+    run.finish("HarmBench classifier results saved. Copyright checks are not implemented.")

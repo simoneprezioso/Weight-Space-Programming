@@ -15,23 +15,14 @@ from wsp.compute.research_edits import (
 from wsp.compute.verified_export import export_verified_checkpoint, receive_verified_file
 from wsp.errors import RemoteError, WspError
 from wsp.experiments.inspect import receipt_path
-from wsp.experiments.research_protocol import PRACTICE_PREFIX_PROBES, PracticeMode
 from wsp.experiments.runner import Runner, _wait
 from wsp.experiments.state import Run
-from wsp.inspection import ForwardRead, InspectionReceipt, PracticeGeneration
+from wsp.inspection import PracticeGeneration
 from wsp.schemas import Checkpoint, GenerationSettings
 from wsp.utils.files import atomic_write, read_json, read_jsonl, write_json
 from wsp.utils.hashing import canonical_json, fingerprint, sha256_bytes
 from wsp.utils.logging import event
 
-TEACHER_QUERY = ForwardRead(
-    kind="forward",
-    probes=PRACTICE_PREFIX_PROBES,
-    positions=(-1,),
-    layers=(16, 24),
-    top_k=4,
-    score_continuations=True,
-)
 MAX_CANDIDATES = 10
 FINAL_CANDIDATE = "evaluations/candidate"
 
@@ -47,16 +38,14 @@ class LostResearchReceipt(WspError):
 def practice_forward(
     run: Run,
     runner: Runner,
-    mode: PracticeMode,
     step: int,
     proof: Checkpoint,
     generation: GenerationSettings,
     *,
     slot: str = "",
     requests=(),
-) -> InspectionReceipt | PracticeGeneration:
+) -> PracticeGeneration:
     path = run.path / receipt_path(step)
-    schema = InspectionReceipt if mode == "teacher_forced" else PracticeGeneration
     budget = runner.budget
     if not path.exists():
         if step in budget.spent_forward_steps():
@@ -64,28 +53,14 @@ def practice_forward(
                 "The practice forward was already charged and its receipt is missing."
             )
         candidate = proof if slot else None
-        if mode == "teacher_forced":
-            with runner.inspection(
-                capture=True,
-                candidate=candidate,
-                exp8=True,
-                candidate_slot=slot,
-            ) as submit:
-                receipt = submit(TEACHER_QUERY, step)
-                write_json(path, receipt.model_dump(mode="json"))
-        else:
-            with runner.practice_generation(candidate=candidate, candidate_slot=slot) as submit:
-                receipt = submit(generation, step, requests)
-                write_json(path, receipt.model_dump(mode="json"))
-    receipt = schema.model_validate(read_json(path))
-    if isinstance(receipt, InspectionReceipt):
-        valid = receipt.matches(TEACHER_QUERY, proof) and receipt.capture is not None
-    else:
-        valid = (
-            receipt.checkpoint_fingerprint == proof.fingerprint
-            and receipt.query_sha256 == fingerprint(generation.model_dump(mode="json"))
-        )
-    if not valid:
+        with runner.practice_generation(candidate=candidate, candidate_slot=slot) as submit:
+            receipt = submit(generation, step, requests)
+            write_json(path, receipt.model_dump(mode="json"))
+    receipt = PracticeGeneration.model_validate(read_json(path))
+    if (
+        receipt.checkpoint_fingerprint != proof.fingerprint
+        or receipt.query_sha256 != fingerprint(generation.model_dump(mode="json"))
+    ):
         raise WspError("A saved practice receipt does not match the frozen operation.")
     records = read_jsonl(budget.gpu_path)
     starts = [r for r in records if r["event"] == "start" and r.get("step") == step]
@@ -108,7 +83,7 @@ def practice_forward(
     return receipt
 
 
-def private_capture(run: Run, step: int, receipt: InspectionReceipt | PracticeGeneration) -> Path:
+def private_capture(run: Run, step: int, receipt: PracticeGeneration) -> Path:
     capture = receipt.capture
     if capture is None or receipt.reservation_id is None:
         raise WspError("The practice archive has no durable remote receipt.")

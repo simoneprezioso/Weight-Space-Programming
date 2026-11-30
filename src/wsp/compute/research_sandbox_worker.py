@@ -56,15 +56,6 @@ def load_original(name: str):
     return (raw.astype(np.uint32) << 16).view(np.float32)
 
 
-def activation(step: int, probe: str, site: str):
-    import numpy as np
-
-    if type(step) is not int or not 1 <= step <= MAX_CAPTURE_STEP:
-        raise ValueError("Unknown practice capture.")
-    with np.load(f"activations-{step:03d}.npz", allow_pickle=False) as archive:
-        return archive[f"{probe}__{site}"]
-
-
 def generation_activation(step: int, case_id: str, site: str, position: str):
     import numpy as np
 
@@ -119,7 +110,6 @@ class _CellSession:
             "edit_plan": None,
             "weight_names": weight_names,
             "load_original": load_original,
-            "activation": activation,
             "generation_activation": generation_activation,
             "practice_record": practice_record,
         }
@@ -128,18 +118,24 @@ class _CellSession:
     def dispatch(self, request: dict) -> dict:
         op = request["op"]
         metrics = {}
+        failure = "error"
         try:
             if op == "execute":
                 source = request["source"]
                 if not isinstance(source, str) or len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
                     raise ValueError("Python cell exceeds its size bound.")
                 self.scope.pop("metrics", None)
-                exec(compile(source, "<experiment-cell>", "exec"), self.scope)
+                failure = "syntax_error"
+                compiled = compile(source, "<experiment-cell>", "exec")
+                failure = "execution_error"
+                exec(compiled, self.scope)
+                failure = "invalid_metrics"
                 metrics = _metrics(self.scope.get("metrics", {}))
             elif op == "restore":
                 self.scope["edit_plan"] = request["edit_plan"]
             else:
                 raise ValueError("Unknown control operation.")
+            failure = "error"
             plan = self.scope.get("edit_plan")
             draft = None
             edited = None
@@ -156,7 +152,7 @@ class _CellSession:
             return {"status": "ok", "metrics": metrics, "draft": edited}
         except BaseException:
             self.scope["edit_plan"] = json.loads(self.current) if self.current is not None else None
-            return {"status": "error", "metrics": {}, "draft": None}
+            return {"status": failure, "metrics": {}, "draft": None}
 
 
 def _serve(scratch: Path) -> None:

@@ -88,8 +88,11 @@ def _receive_verified_file(
                 stream.flush()
                 os.fsync(stream.fileno())
             try:
-                # A hard link is atomic and fails if another receiver already published.
-                os.link(staging, destination)
+                # Both operations publish atomically and fail if the destination exists.
+                if os.name == "nt":
+                    staging.rename(destination)
+                else:
+                    os.link(staging, destination)
             except FileExistsError:
                 _verify_file(destination, size, sha256)
         return destination

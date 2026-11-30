@@ -412,7 +412,7 @@ def publish_research_edits(
                 raise WspError("The research checkpoint destination already exists.")
             publish.rename(target)
         return receipt
-    except (OSError, ValueError):
+    except ValueError:
         raise WspError("Cannot stage the verified research edit.") from None
 
 
@@ -442,5 +442,5 @@ def verify_research_edits(
             raise WspError("The staged derivative does not match the verified checkpoint lineage.")
         _verify_round(destination / CHECKPOINT_DIRECTORY, parent_proof, receipt)
         return receipt
-    except (OSError, ValueError):
+    except ValueError:
         raise WspError("Cannot independently verify the staged research edit.") from None

@@ -44,14 +44,16 @@ class _Draft(Schema):
 
 
 class _Reply(Schema):
-    status: Literal["ok", "error"]
+    status: Literal["ok", "error", "syntax_error", "execution_error", "invalid_metrics"]
     metrics: Metrics
     draft: _Draft | None
 
 
 @dataclass(frozen=True)
 class PythonCellReceipt:
-    status: Literal["ok", "error"]
+    status: Literal[
+        "ok", "error", "syntax_error", "execution_error", "invalid_metrics", "invalid_draft"
+    ]
     metrics: dict[str, float]
     edit_plan: dict | None = field(default=None, repr=False)
 
@@ -87,6 +89,7 @@ class ResearchSandbox:
         self._sandbox = sandbox
         self._cell_seconds = cell_seconds
         self._closed = False
+        self._verified_plan: dict | None = None
         self._imported: dict[int, CaptureFile] = {}
         self._practice: dict[int, str] = {}
 
@@ -234,7 +237,7 @@ class ResearchSandbox:
         raw = self._process("relay", MAX_REPLY_BYTES, canonical_json(body))
         try:
             reply = _Reply.model_validate_json(raw)
-            if reply.status == "error" and (reply.metrics or reply.draft is not None):
+            if reply.status != "ok" and (reply.metrics or reply.draft is not None):
                 raise ValueError("Sandbox error response contained unexpected values.")
             return reply
         except (ValueError, ValidationError):
@@ -254,21 +257,23 @@ class ResearchSandbox:
             try:
                 plan = _validated_plan(payload)
             except WspError:
-                return PythonCellReceipt("error", {})
+                self.restore_edit_plan(self._verified_plan)
+                return PythonCellReceipt("invalid_draft", {})
+        if reply.status == "ok":
+            self._verified_plan = plan
         return PythonCellReceipt(reply.status, reply.metrics, plan)
 
-    def restore_edit_plan(self, plan: dict) -> None:
-        staged = _validated_plan(plan)
+    def restore_edit_plan(self, plan: dict | None) -> None:
+        staged = _validated_plan(plan) if plan is not None else None
         encoded = canonical_json(staged)
+        expected = (
+            _Draft(size=len(encoded), sha256=sha256_bytes(encoded)) if staged is not None else None
+        )
         reply = self._exchange({"op": "restore", "edit_plan": staged})
-        if (
-            reply.status != "ok"
-            or reply.draft is None
-            or reply.draft.size != len(encoded)
-            or reply.draft.sha256 != sha256_bytes(encoded)
-        ):
+        if reply.status != "ok" or reply.draft != expected:
             self._close()
             raise RemoteError("The research sandbox could not restore the validated draft.")
+        self._verified_plan = staged
 
     def import_activation(
         self, local_verified_npz: Path, *, step: int, receipt: CaptureFile

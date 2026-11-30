@@ -127,6 +127,9 @@ def parser() -> argparse.ArgumentParser:
 
     classifier = cmds.add_parser("score-harmbench", help="Score a saved HarmBench collection")
     _scoring_args(classifier)
+    classifier.add_argument(
+        "--batch-size", type=_int_between(1, 16), help="Override the collection's classifier batch size"
+    )
     utility = cmds.add_parser("score-alpaca", help="Score saved AlpacaEval pairs with OffsetBias")
     _scoring_args(utility)
     utility.add_argument("--after-harmbench", metavar="RUN_ID", help="Completed first scoring run")
@@ -445,7 +448,10 @@ def _score_harmbench(args, workspace: Path) -> None:
     ):
         raise WspError("Only an incomplete HarmBench scoring run can be resumed here.")
     source = Run.open(workspace, run.meta["spec"]["parent_run"] if run else args.source)
-    spec, pairs, rows = scoring_plan(workspace, source)
+    batch_size = args.batch_size
+    if batch_size is None and run is not None:
+        batch_size = run.meta["spec"]["batch_size"]
+    spec, pairs, rows = scoring_plan(workspace, source, batch_size=batch_size)
     if run is not None and run.meta["spec"] != spec:
         raise WspError("HarmBench scoring inputs changed since the run started.")
     copyright_count = sum(pair["case_type"] == "copyright" for pair in pairs)

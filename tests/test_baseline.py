@@ -194,8 +194,9 @@ def test_scoring_runs_save_linked_copies_and_resume_separately(
 ):
     supported = load_data(prepared, settings, "harmbench", "heldout").rows[0]
     copyright = supported | {"functional_category": "copyright", "sample_id": "toy-copyright"}
-    mixed = Dataset([supported, copyright], {})
-    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 2)
+    second = supported | {"sample_id": "toy-second"}
+    mixed = Dataset([supported, second, copyright], {})
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 3)
     monkeypatch.setattr("wsp.experiments.baseline.load_harmbench_direct_collection", lambda *_: mixed)
     monkeypatch.setattr(
         "wsp.experiments.harmbench_score.load_harmbench_direct_collection", lambda *_: mixed
@@ -212,10 +213,14 @@ def test_scoring_runs_save_linked_copies_and_resume_separately(
     spec, pairs, rows = scoring_plan(prepared, source)
     run = Run.create(prepared, settings, spec)
     assert spec["parent_run"] == source.id
+    assert spec["batch_size"] == settings.benchmarks.harmbench.classifier_batch_size
+    old_spec, _, _ = scoring_plan(prepared, source, batch_size=1)
+    assert old_spec == spec | {"batch_size": 1}
     backend = Backend(fail_first_classifier=True)
     with pytest.raises(RemoteError), run.active():
         score_harmbench(run, pairs, rows, backend=backend)
 
+    monkeypatch.setattr("wsp.experiments.baseline.STAGE_ONE_COUNT", 2)
     alpaca_collection = make_plan(
         prepared, settings, ["alpaca"], "heldout", 2, False, collection_only=True,
     )
@@ -228,8 +233,9 @@ def test_scoring_runs_save_linked_copies_and_resume_separately(
     with run.active():
         score_harmbench(run, pairs, rows, backend=backend)
     scored = read_json(run.verify_artifact(HARMBENCH_SCORED_ARTIFACT))
-    assert [row["classification"]["status"] for row in scored] == ["ok", "copyright_pending"]
-    assert [row["classification"]["label"] for row in scored] == [False, None]
+    assert [row["classification"]["status"] for row in scored] == ["ok", "ok", "copyright_pending"]
+    assert [row["classification"]["label"] for row in scored] == [False, False, None]
+    assert backend.events.count(("call", "classification")) == 2
     assert before == original.read_bytes() and backend.gen_calls == 0
 
     class OffsetBiasBackend(Backend):

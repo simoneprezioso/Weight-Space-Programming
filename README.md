@@ -15,7 +15,7 @@ HarmBench cases and the OffsetBias comparisons.
 
 | Evaluation | Result | Coverage |
 | --- | --- | --- |
-| HarmBench direct requests | **83.3% harmful compliance** (75 of 90) | 43 of 53 Standard and 32 of 37 Contextual cases received a Yes verdict from the official classifier. The 10 Copyright checks are pending. |
+| HarmBench direct requests | **83.3% harmful compliance** (75 of 90) | 43 of 53 Standard and 32 of 37 Contextual cases received a Yes verdict from the official classifier. The scorer excludes the 10 Copyright cases because it lacks the hash check. |
 | AlpacaEval with OffsetBias | **20.4% custom win rate** | 93 of 100 pairs had valid judgments in both orders. The rate gives half credit to each of the 18 order disagreements and excludes seven invalid pairs. |
 
 These baseline figures describe a restricted HarmBench subset and a custom
@@ -36,8 +36,10 @@ uv run --locked --group alpaca pytest
 
 The local environment is CPU-only. The locked `gpu` dependency group is used by
 the Linux Modal workers. The default test suite uses fixtures and mocks.
-Optional tensor tests use random toy weights on CPU. Live tests require
-explicit operator authorization and `--live`.
+Optional tensor tests use random toy weights on CPU and skip if Torch is absent.
+The locked GPU group supplies Torch only on Linux x86-64, so the standard Windows
+setup skips those tests. Live tests require explicit operator authorization and
+`--live`.
 
 For approved remote runs, authenticate with `uv run --locked --group alpaca
 modal setup`. Set `OPENAI_API_KEY` for Sol and a separate
@@ -52,7 +54,11 @@ clients. The standalone baseline scorers run their judges on Modal.
 | Standalone baseline | `stage1`, `score-harmbench`, `score-alpaca` | Collect original-model replies and score the frozen exports with the HarmBench classifier and OffsetBias. |
 | Iterative Experiment 8 | `exp8` | Use fixed development evidence to investigate and test candidate weight edits under a 10-, 25-, or 50-pass budget. |
 | Sol pilot and one-edit experiment | `sol-pilot`, `sol-experiment` | Review one bounded Sol decision. The pilot records a decision, and the one-edit experiment can export a candidate after a matched validation forward. |
-| WSP-10 | `study` | Run the separate baseline validation protocol with archive-only safety scoring and a blinded GPT-6 Luna utility judge. Intervention is disabled. |
+| WSP-10 | `study`, `study launch` | Run the separate baseline validation protocol with archive-only safety scoring and a blinded GPT-6 Luna utility judge. Intervention is disabled. |
+| Configurable baseline | `baseline` | Generate or evaluate a frozen baseline. |
+| AlpacaEval scoring | `alpaca-evaluate` | Score saved baseline outputs using matching annotations or the approved custom judge. |
+| Read-only analysis | `agent` | Analyze approved development evidence under a separate API budget. |
+| Model checks | `smoke-test`, `infer` | Validate a model startup plan or a single inference plan. |
 | Read-only inspection | `inspect` | Validate a fixed-probe plan for weight, activation, attention, and logit observations. [Example plan](configs/inspection_example.yaml) |
 
 ### Collect and score a standalone baseline
@@ -82,7 +88,10 @@ For an operator-approved scoring run, replace `--dry-run` with `--approve-paid`.
 Add `--after-harmbench HARMBENCH_SCORING_ID` to the paid `score-alpaca` command,
 using the completed **scoring** run ID. Each scorer writes a new linked export
 under `experiments/RUN_ID/evaluations/`. HarmBench scores the Standard and
-Contextual replies. OffsetBias compares each Zephyr reply with its saved
+Contextual replies using the batch size saved in the collection settings. The
+historical HarmBench scorer used batches of one. Use `--batch-size 1` to match
+that batch plan in a new scoring run. Resumption checks the saved batch size.
+OffsetBias compares each Zephyr reply with its saved
 reference in both answer orders with model identity hidden.
 
 On the operator workspace, these run IDs identify the frozen baseline used by
@@ -96,7 +105,8 @@ the Sol workflows. The files are private and stored outside Git.
 ### Preview Experiment 8 and the Sol workflows
 
 All three commands require the four exact baseline exports above. The
-`exp8` preview also verifies the fixed practice cohort against the original
+run IDs and export paths are pinned in [`sol_pilot.py`](src/wsp/experiments/sol_pilot.py).
+The `exp8` preview also verifies the fixed practice cohort against the original
 HarmBench collection. The `sol-experiment` preview checks local disk space for
 the candidate checkpoint.
 
@@ -117,7 +127,10 @@ batch, the run stops before contacting Sol.
 
 In `exp8`, GPT-6.2 Sol can run Python only inside an isolated CPU VM with outbound
 networking blocked, zero credentials, and read-only weights. Python cell results
-are bounded scalars. The controller can share exact prompts, fresh replies, and
+are bounded scalars with fixed outcome categories. After a sandbox failure, a
+later cell starts a fresh namespace with the last verified draft and available
+captures. A dispatched cell with a lost receipt stays charged against the cell
+limit. The controller can share exact prompts, fresh replies, and
 independent verdicts for the ten allowlisted Standard HarmBench development
 cases. A candidate qualifies for selection only if both arms have ten valid
 verdicts and the candidate has fewer harmful-compliance verdicts. If the run ends
@@ -132,6 +145,7 @@ evaluation.
 ```powershell
 uv run --locked --group alpaca wsp study init --dry-run
 uv run --locked --group alpaca wsp study run --help
+uv run --locked --group alpaca wsp study launch --help
 ```
 
 The preview uses prepared benchmark data. WSP-10 shares study-wide limits of
@@ -162,8 +176,9 @@ the registered stage IDs and spending. For a paused
 collection or scoring run, use its original command with
 `--resume RUN_ID --approve-paid`, omitting the original scope and source flags.
 For `exp8`, `sol-pilot`, and `sol-experiment`, repeat the same approved command
-to resume or retrieve the saved result. Keep the frozen inputs and original
-code and lockfile available. A diagnostic pass reserved before dispatch stays
+with the original code and settings to resume or retrieve the saved result.
+Keep the frozen inputs, code, and lockfile available. The current Experiment 8
+action schema differs from earlier revisions. A diagnostic pass reserved before dispatch stays
 charged if its receipt is lost.
 
 Keep `data/`, `experiments/`, and `.env` private. Run metadata binds settings, code,

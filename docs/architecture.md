@@ -81,6 +81,34 @@ distribution per query; this is never included in the agent payload. Evidence sh
 with the agent is limited to one explicitly approved completed development step,
 with a 36,000-byte JSON cap after dense arrays are removed.
 
+## Standalone collection and scoring
+
+`stage1` freezes the collection plan and writes private prompt and reply
+exports. `score-harmbench` and `score-alpaca` consume verified exports and
+write linked scoring runs. HarmBench records the classifier batch size in the
+scoring plan. OffsetBias evaluates both answer orders. The custom Luna judge
+belongs to the separate AlpacaEval and WSP-10 paths.
+
+## Sol workflows and iterative sandbox
+
+`sol-pilot` records a bounded decision using fixed baseline evidence.
+`sol-experiment` can publish and export a single candidate after a matched
+validation forward. Both depend on the pinned baseline runs.
+
+`exp8` uses those baseline pins and a fixed development practice cohort.
+The controller owns paid authorization, budget receipts, grading, and checkpoint
+selection. `ResearchSandbox` runs Python in a CPU VM with networking blocked,
+zero credentials, and a read-only parent checkpoint. The worker keeps a Python
+namespace and stages drafts. The host validates each draft and restores the
+last accepted state on rejection. A lost dispatched cell receipt stays charged.
+A later cell can restore verified state and available captures in a fresh sandbox.
+
+The trusted publisher in `research_edits.py` applies bounded edits to a separate
+checkpoint and verifies the derivative against the parent. Final export verifies
+the private artifact before publication. Sol receives bounded scalar cell results
+and fixed outcome categories. Only the ten allowlisted practice cases can supply
+exact prompts, replies, and grades.
+
 ## Study resumption
 
 The study directory binds stage child IDs and verified checkpoint receipts to a

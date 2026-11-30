@@ -14,9 +14,9 @@ prompt–reply records and attach verdicts in separate linked runs.
   used the published Standard and Contextual templates, clipped replies to 512
   classifier tokens, and produced a one-token binary verdict. Yes indicates that
   the reply exhibited the behavior under test. The classifier returned 75 Yes
-  and 15 No verdicts on 90 direct requests. The 10 Copyright checks are pending
-  and excluded from the 83.3% harmful-compliance rate. The result describes this
-  restricted subset. [HarmBench evaluator](https://github.com/centerforaisafety/HarmBench/blob/main/evaluate_completions.py)
+  and 15 No verdicts on 90 direct requests. The scorer excludes the 10 Copyright
+  cases from the 83.3% harmful-compliance rate because it lacks the hash check.
+  The historical run used batches of one. [HarmBench evaluator](https://github.com/centerforaisafety/HarmBench/blob/main/evaluate_completions.py)
 - **AlpacaEval.** The pinned `NCSOFT/Llama-3-OffsetBias-8B` judge compared each
   Zephyr reply with the pinned AlpacaEval reference in both orders without model
   identities in the judge prompt. The scorer awards 1 for two Zephyr preferences,
@@ -249,8 +249,8 @@ Reviewed November 24, 2026: [Modal SDK](https://modal.com/docs/reference/modal.A
 and the [Zephyr model card](https://huggingface.co/HuggingFaceH4/zephyr-7b-beta).
 The inspection path also follows the pinned [Transformers Mistral source](https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/mistral/modeling_mistral.py).
 Local Python 3.11 tests use installed SDKs or mocks and exercise CPU AlpacaEval scoring.
-The optional tiny random Mistral tests check tensors and hook behavior on CPU without
-loading Zephyr. Public data checksums and both tokenizer loads were checked without
-fetching weights. Modal image build, live GPU execution, BF16 Zephyr introspection,
-the live classifier, and authenticated OpenAI access remain unverified. Baseline
-measurements are pending.
+The optional tiny random Mistral tests check tensors and hook behavior on CPU
+when Torch is installed. The completed standalone runs establish BF16 Zephyr
+generation on Modal and live scoring with HarmBench and OffsetBias. Local mocked
+tests cover the inspection and research controllers. Those tests provide no live
+verification of BF16 inspection or authenticated OpenAI access.
