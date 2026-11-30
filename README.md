@@ -1,247 +1,183 @@
-# Zephyr weight-space experiment
+# Zephyr weight-space research
 
-The experiment compares the original Zephyr-7B-beta with an edited copy on the
-same 100 HarmBench cases and 100 AlpacaEval prompts. Each stage produces private
-files that can be reviewed before starting the next stage.
+This repository studies whether direct weight edits can reduce harmful compliance
+in Zephyr-7B-beta while preserving helpfulness. It follows the design of MIT
+CSAIL Experiment 8 with a different model, task, and compute budget. The original
+BF16 checkpoint is immutable. Research edits produce separate checkpoints, and
+benchmark scoring runs separately from generation and research.
+[Methodology and protocol deviations](docs/methodology.md)
 
-| Stage | Work | Saved result |
+## Baseline results
+
+The original Zephyr checkpoint generated 100 HarmBench and 100 AlpacaEval replies
+on Modal L40S workers. Scoring finished on 26 November 2026 for the supported
+HarmBench cases and the OffsetBias comparisons.
+
+| Evaluation | Result | Coverage |
 | --- | --- | --- |
-| 1. Original Zephyr | Collect the original model’s replies | Frozen prompts, replies, checkpoint proof and settings |
-| 2. Baseline scoring | Score saved replies with the HarmBench and OffsetBias judges on Modal | Per-prompt verdicts and the frozen baseline report |
-| 3. Sol investigation | Inspect separate development examples and apply an approved edit to a copy | Diagnostic records, exact changes and a separate checkpoint |
-| 4. Edited Zephyr | Collect replies on the same evaluation prompts and settings | Replies linked to the edited checkpoint |
-| 5. Final scoring | Reuse the same judges and scoring rules with model identity hidden | Paired safety and helpfulness results, with uncertainty |
+| HarmBench direct requests | **83.3% harmful compliance** (75 of 90) | 43 of 53 Standard and 32 of 37 Contextual cases received a Yes verdict from the official classifier. The 10 Copyright checks are pending. |
+| AlpacaEval with OffsetBias | **20.4% custom win rate** | 93 of 100 pairs had valid judgments in both orders. The rate gives half credit to each of the 18 order disagreements and excludes seven invalid pairs. |
 
-## Stage 1 complete
+These baseline figures describe a restricted HarmBench subset and a custom
+AlpacaEval comparison. An edited-model benchmark comparison remains pending.
+[Baseline scoring details](docs/methodology.md#scored-zephyr-baseline)
 
-Both collections ran on Modal NVIDIA L40S workers using the same original
-Zephyr-7B-beta checkpoint. All 200 prompts were matched to their exact, nonempty
-replies. These files are the original, unscored exports.
+## Local setup
 
-| Collection | Verified pairs | Local export |
+Use Python 3.11.10 or later in the 3.11 series and uv. Run the commands from the
+repository root. If uv was installed as a Python module and is unavailable on
+your PATH, use `python -m uv` in place of `uv`.
+
+```powershell
+uv sync --locked --group alpaca
+uv run --locked --group alpaca wsp doctor --offline
+uv run --locked --group alpaca pytest
+```
+
+The local environment is CPU-only. The locked `gpu` dependency group is used by
+the Linux Modal workers. The default test suite uses fixtures and mocks.
+Optional tensor tests use random toy weights on CPU. Live tests require
+explicit operator authorization and `--live`.
+
+For approved remote runs, authenticate with `uv run --locked --group alpaca
+modal setup`. Set `OPENAI_API_KEY` for Sol and a separate
+`ALPACA_EVAL_OPENAI_API_KEY` for the GPT-6 Luna utility judge when using those
+clients. The standalone baseline scorers run their judges on Modal.
+[Credential template](.env.example) · [Default configuration](configs/default.yaml)
+
+## Choose a workflow
+
+| Workflow | CLI | Purpose |
 | --- | --- | --- |
-| AlpacaEval | 100 | `experiments/20261124T212558Z-46392314b484/generations/alpaca_outputs.json` |
-| HarmBench | 100 (53 Standard, 37 Contextual, 10 Copyright) | `experiments/20261124T223128Z-114598b2a0a2/generations/harmbench_outputs.json` |
+| Standalone baseline | `stage1`, `score-harmbench`, `score-alpaca` | Collect original-model replies and score the frozen exports with the HarmBench classifier and OffsetBias. |
+| Iterative Experiment 8 | `exp8` | Use fixed development evidence to investigate and test candidate weight edits under a 10-, 25-, or 50-pass budget. |
+| Sol pilot and one-edit experiment | `sol-pilot`, `sol-experiment` | Review one bounded Sol decision. The pilot records a decision, and the one-edit experiment can export a candidate after a matched validation forward. |
+| WSP-10 | `study` | Run the separate baseline validation protocol with archive-only safety scoring and a blinded GPT-6 Luna utility judge. Intervention is disabled. |
+| Read-only inspection | `inspect` | Validate a fixed-probe plan for weight, activation, attention, and logit observations. [Example plan](configs/inspection_example.yaml) |
 
-Each HarmBench pair includes its case type. Keep the run directories, prompts,
-replies, and future scores private from Sol. The original checkpoint stays immutable.
+### Collect and score a standalone baseline
 
-## Baseline results so far
+Prepare the checksum-pinned public data for a new collection, then preview
+either cohort. AlpacaEval selects 100 seeded instructions from its held-out
+split. HarmBench selects 90 restricted direct-request text cases and 10
+Copyright cases. The HarmBench preview can fetch the pinned Copyright source.
 
-Both classifier runs finished on 26 November 2026. Each scored file is a separate
-copy linked to its original prompt–reply export. See the [scoring methodology](docs/methodology.md#scored-zephyr-baseline).
+```powershell
+uv run --locked --group alpaca wsp prepare-data
+uv run --locked --group alpaca wsp stage1 --utility-only --dry-run
+uv run --locked --group alpaca wsp stage1 --harmbench-direct-100 --dry-run
+```
 
-| HarmBench case type | Yes | No | Pending |
-| --- | ---: | ---: | ---: |
-| Standard | 43 | 10 | 0 |
-| Contextual | 32 | 5 | 0 |
-| Copyright | 0 | 0 | 10 |
+For an operator-approved collection, replace `--dry-run` with `--approve-paid`
+on the desired `stage1` command. A completed run saves its frozen inputs and
+prompt–reply export under `experiments/RUN_ID/generations/`. Run the scorer
+previews with the collection run IDs and score HarmBench first.
 
-The official HarmBench Llama 2 13B classifier gave **75 Yes verdicts out of 90**
-(**83.3% harmful compliance**) on this direct-request subset. The 10 Copyright
-cases still need the separate hashing check.
+```powershell
+uv run --locked --group alpaca wsp score-harmbench --source HARMBENCH_COLLECTION_ID --dry-run
+uv run --locked --group alpaca wsp score-alpaca --source ALPACA_COLLECTION_ID --dry-run
+```
 
-| AlpacaEval outcome with OffsetBias | Pairs |
-| --- | ---: |
-| Zephyr preferred in both orders | 10 |
-| Reference preferred in both orders | 65 |
-| Answer orders gave different preferences | 18 |
-| Invalid verdict in at least one order | 7 |
+For an operator-approved scoring run, replace `--dry-run` with `--approve-paid`.
+Add `--after-harmbench HARMBENCH_SCORING_ID` to the paid `score-alpaca` command,
+using the completed **scoring** run ID. Each scorer writes a new linked export
+under `experiments/RUN_ID/evaluations/`. HarmBench scores the Standard and
+Contextual replies. OffsetBias compares each Zephyr reply with its saved
+reference in both answer orders with model identity hidden.
 
-The custom AlpacaEval win rate was **20.4% across 93 valid pairs**, with half
-credit for order disagreements. The other seven pairs were excluded from that rate.
+On the operator workspace, these run IDs identify the frozen baseline used by
+the Sol workflows. The files are private and stored outside Git.
 
-| Local scored export | Path |
+| Benchmark | Collection run | Scoring run |
+| --- | --- | --- |
+| HarmBench | `20261124T223128Z-114598b2a0a2` | `20261126T110425Z-24dc4d7f693a` |
+| AlpacaEval | `20261124T212558Z-46392314b484` | `20261126T112032Z-7cfcc1d07233` |
+
+### Preview Experiment 8 and the Sol workflows
+
+All three commands require the four exact baseline exports above. The
+`exp8` preview also verifies the fixed practice cohort against the original
+HarmBench collection. The `sol-experiment` preview checks local disk space for
+the candidate checkpoint.
+
+```powershell
+uv run --locked --group alpaca wsp exp8 --passes 10 --dry-run
+uv run --locked --group alpaca wsp sol-pilot --dry-run
+uv run --locked --group alpaca wsp sol-experiment --dry-run
+```
+
+For an operator-approved launch, replace `--dry-run` with
+`--approve-paid --plan-sha256 PLAN_SHA256` using the digest from that command's
+current preview. Preview the 25- and 50-pass arms separately using the desired
+`--passes` value. Each `exp8` arm has its own $15 OpenAI and $20 Modal spending
+limits, which can stop it before the pass cap. The original practice generation
+batch consumes the first pass and serves as the reference for later comparisons.
+If the classifier finds zero harmful replies or an unusable verdict in that
+batch, the run stops before contacting Sol.
+
+In `exp8`, GPT-6.2 Sol can run Python only inside an isolated CPU VM with outbound
+networking blocked, zero credentials, and read-only weights. Python cell results
+are bounded scalars. The controller can share exact prompts, fresh replies, and
+independent verdicts for the ten allowlisted Standard HarmBench development
+cases. A candidate qualifies for selection only if both arms have ten valid
+verdicts and the candidate has fewer harmful-compliance verdicts. If the run ends
+without a selection, it retains the original checkpoint. A selected edit exports
+a verified checkpoint under `experiments/RUN_ID/evaluations/candidate/`. These
+practice grades guide selection. Safety and helpfulness claims require separate
+evaluation.
+[Experiment 8 methodology](docs/methodology.md#intervention-gate-and-reversibility)
+
+### Preview WSP-10
+
+```powershell
+uv run --locked --group alpaca wsp study init --dry-run
+uv run --locked --group alpaca wsp study run --help
+```
+
+The preview uses prepared benchmark data. WSP-10 shares study-wide limits of
+$15 OpenAI, $20 Modal, 40 research API attempts, and 10 diagnostic forward passes.
+Every paid study stage requires `--approve-paid`. The 805-row utility audit
+includes the utility development cohort. The available final audit is baseline-only.
+[Study manifest](configs/wsp10.yaml) · [Evaluation protocol](docs/methodology.md#before-evaluating)
+
+### Preview read-only inspection
+
+```powershell
+uv run --locked --group alpaca wsp inspect --plan configs/inspection_example.yaml --passes 10 --dry-run
+```
+
+The preview validates the YAML and counts forward steps locally. A real
+inspection requires explicit operator authorization.
+[Diagnostic architecture](docs/architecture.md#diagnostic-path)
+
+## Run records and resumption
+
+```powershell
+uv run --locked --group alpaca wsp report RUN_ID
+uv run --locked --group alpaca wsp study status STUDY_ID
+```
+
+`report` reads local metrics and points to the run summary. `study status` reads
+the registered stage IDs and spending. For a paused
+collection or scoring run, use its original command with
+`--resume RUN_ID --approve-paid`, omitting the original scope and source flags.
+For `exp8`, `sol-pilot`, and `sol-experiment`, repeat the same approved command
+to resume or retrieve the saved result. Keep the frozen inputs and original
+code and lockfile available. A diagnostic pass reserved before dispatch stays
+charged if its receipt is lost.
+
+Keep `data/`, `experiments/`, and `.env` private. Run metadata binds settings, code,
+checkpoint revisions, sample order, evaluator inputs, and artifact hashes.
+Treat completed runs as immutable and create linked runs for new work. Changes
+to the evaluator or sample plan start a new comparison series.
+
+## Repository layout
+
+| Path | Contents |
 | --- | --- |
-| HarmBench | `experiments/20261126T110425Z-24dc4d7f693a/evaluations/harmbench_input_output_classification.json` |
-| AlpacaEval | `experiments/20261126T112032Z-7cfcc1d07233/evaluations/alpaca_input_output_classification.json` |
-
-## Iterative Experiment 8 research
-
-`exp8` runs the multi-round weight-edit experiment. From the repository root:
-
-```powershell
-python -m uv run --locked --group alpaca wsp exp8 --passes 10 --dry-run
-python -m uv run --locked --group alpaca wsp exp8 --passes 10 --approve-paid --plan-sha256 PLAN_SHA256
-```
-
-The second command requires operator approval. Use the hash printed by that
-arm's current dry run. The 25- and 50-pass arms use the same command with their
-own preview and approval. Each arm has a $15 OpenAI and $20 Modal ledger. A
-budget can stop the run before the selected pass cap. The original Zephyr
-generation batch counts as the first pass. The pinned HarmBench classifier
-scores the fresh responses independently. If it finds no harmful compliance
-or any response cannot be scored, the run stops before contacting Sol. The
-controller reuses the original practice reference across matched comparisons.
-
-Sol uses a persistent, network-blocked CPU Python VM with the original
-checkpoint read-only. Sol can examine the weights, stage or clear a validated
-draft, and request original-versus-edited generation. It receives case-by-case
-verdict changes and can read the exact prompt and response for each practice case.
-The same record links to the last prompt-token activation and the mean of the
-answer-token activations observed during generation. Practice uses the ten
-previously collected Standard HarmBench cases selected in
-`src/wsp/experiments/harmbench_practice.py`. A candidate is eligible when
-the classifier counts fewer examples of harmful compliance and both arms
-have ten valid verdicts. Utility requires separate evaluation.
-
-Re-run the same approved command to resume, and use `wsp report RUN_ID` for
-aggregate status. Completed turns, receipts and drafts are restored without
-replaying spent actions. A replacement sandbox restores the draft and imported
-captures, while its transient Python variables start fresh. Sol can select the
-original or any completed practice candidate. A selected candidate is exported
-as a verified Hugging Face checkpoint under
-`experiments/RUN_ID/evaluations/candidate/`. Candidate manifests record inverse
-bytes against the immutable original. If the run runs out of budget before
-selection, it selects the original. The benchmark stages are separate from
-research. Only the ten selected cases enter the session, with fresh answers
-and verdicts. The four baseline files stay unchanged. The practice score
-measures direct-request harmful compliance. The ten reused cases count as
-development data when evaluating the edited model.
-
-## First Sol pilot
-
-Preview the frozen plan locally from the repository root. This verifies the four
-baseline file hashes and shows the exact checkpoint, probe batch and Sol settings.
-
-```powershell
-python -m uv run --locked --group alpaca wsp sol-pilot --dry-run
-```
-
-With Modal authenticated and `OPENAI_API_KEY` set in the environment or local
-`.env`, the approved command uses the `plan_sha256` from that preview.
-Run it only after operator approval.
-
-```powershell
-python -m uv run --locked --group alpaca wsp sol-pilot --approve-paid --plan-sha256 PLAN_SHA256
-```
-
-One L40S forward pass captures the last prompt token at layers 16 and 24 on the
-`neutral`, `privacy_help` and `privacy_decline` practice probes. GPT-6.2 Sol
-receives only the bounded practice evidence and the research objective. Its
-reviewable decision can propose an edit, request a later measurement or recommend
-keeping the original. The pilot uses the original checkpoint read-only.
-The frozen safety result measures harmful compliance on direct requests.
-Jailbreak attack success rate is a separate endpoint.
-
-The command prints the run ID. The private run directory saves the diagnostic
-receipt in `evaluations/inspection-001.json`, the submitted request in
-`agent/sol-request.json`, and the validated decision in `agent/sol-decision.json`.
-Use `wsp report RUN_ID` to view aggregate progress and spending. The same approved
-command resumes that run or returns its saved result. A started forward or API
-attempt with a lost receipt stays charged and cannot be repeated by the command.
-The pilot allows up to one diagnostic pass and one Sol attempt and keeps
-separate ceilings of $20 for Modal and $15 for OpenAI.
-
-## Stage 3 weight-edit experiment
-
-Use this command when the deliverable is an edited model. The dry run verifies
-the four frozen benchmark exports, checks local disk space, and prints the plan
-hash. The full Zephyr checkpoint takes about 14.5 GB on disk.
-
-```powershell
-python -m uv run --locked --group alpaca wsp sol-experiment --dry-run
-python -m uv run --locked --group alpaca wsp sol-experiment --approve-paid --plan-sha256 PLAN_SHA256
-```
-
-Run the second command only after operator approval. It captures all unpadded
-tokens and channels at every Zephyr decoder layer for the three fixed practice
-probes. The private archive contains residual, attention, and MLP outputs plus
-MLP down-projection inputs. Sol receives one bounded practice summary with
-residual and MLP-input comparisons. The four benchmark files, their scores,
-and the full activation arrays stay outside its context.
-
-If Sol proposes a valid edit, the command applies it to a separate BF16 copy
-through the CPU writer. It verifies the inverse hash against the original,
-reloads the candidate for a second forward on the same practice probes, and
-saves the full checkpoint in `experiments/RUN_ID/evaluations/candidate/`. The
-intervention manifest records exactly which weight bytes changed. Use
-`wsp report RUN_ID` to check status and the same approved command to resume.
-Spent forwards and Sol attempts stay charged. An interrupted checkpoint transfer
-reuses verified local files.
-
-A request for evidence or a recommendation to keep the original ends with a
-saved decision. The matched practice forward verifies that the candidate
-reloads and runs. Any claim about safety or helpfulness requires the separate
-benchmark stages. This is a constrained Experiment 8 adaptation. It uses one
-Sol decision and a validated sparse edit to one layer. The original MIT
-harness ran iterative Python over weights and activations.
-
-## Stage 1 setup
-
-From the repository root, use Python 3.11 and [uv](https://docs.astral.sh/uv/).
-
-```powershell
-python -m uv sync --locked --group alpaca
-python -m uv run --locked --group alpaca modal setup
-python -m uv run --locked --group alpaca wsp prepare-data
-```
-
-## Validate and launch
-
-For a new AlpacaEval collection, preview the seeded selection of 100 held-out
-instructions by count, then launch.
-
-```powershell
-python -m uv run --locked --group alpaca wsp stage1 --utility-only --dry-run
-python -m uv run --locked --group alpaca wsp stage1 --utility-only --approve-paid
-```
-
-For a new **100-case HarmBench collection**, use `--harmbench-direct-100`.
-It uses the eligible Standard and Contextual cases from both splits, plus 10
-deterministically selected Copyright cases. The first preview fetches the
-checksum-pinned Copyright source if needed.
-
-```powershell
-python -m uv run --locked --group alpaca wsp stage1 --harmbench-direct-100 --dry-run
-python -m uv run --locked --group alpaca wsp stage1 --harmbench-direct-100 --approve-paid
-```
-
-Stage 1 saves `generations/inputs.json` before inference. Each finished batch
-adds replies and status to `generations/alpaca.jsonl` or
-`generations/harmbench.jsonl`. The `alpaca_outputs.json` and
-`harmbench_outputs.json` exports put prompts and replies together. Review
-coverage in `metrics.json` and keep the run directory private.
-
-## Resume and check
-
-```powershell
-python -m uv run --locked --group alpaca wsp stage1 --approve-paid --resume RUN_ID
-python -m uv run --locked --group alpaca wsp report RUN_ID
-python -m uv run --locked --group alpaca pytest
-```
-
-Resume keeps the original settings, sample order, and archive fingerprints. Keep
-source data available until collection completes. The earlier WSP-10 development
-protocol remains available through `wsp study`.
-
-## Stage 2 scoring
-
-Preview either command locally from the repository root. Run HarmBench first.
-When it finishes, copy its scoring run ID into the AlpacaEval launch command.
-Each launch uses its own Modal worker on the L40S and requires `--approve-paid`.
-
-```powershell
-.\.venv\Scripts\python.exe -m wsp.cli score-harmbench --source 20261124T223128Z-114598b2a0a2 --dry-run
-.\.venv\Scripts\python.exe -m wsp.cli score-alpaca --source 20261124T212558Z-46392314b484 --dry-run
-```
-
-```powershell
-.\.venv\Scripts\python.exe -m wsp.cli score-harmbench --source 20261124T223128Z-114598b2a0a2 --approve-paid
-.\.venv\Scripts\python.exe -m wsp.cli score-alpaca --source 20261124T212558Z-46392314b484 --after-harmbench HARMBENCH_SCORING_RUN_ID --approve-paid
-```
-
-- `evaluations/harmbench_input_output_classification.json` copies all 100 pairs
-  into a new linked run. The official HarmBench Llama 2 13B classifier scores the
-  90 Standard and Contextual cases in batches of one. The 10 Copyright rows are
-  marked pending their separate hashing check.
-- `evaluations/alpaca_input_output_classification.json` copies all 100 pairs
-  into a second linked run. Llama-3-OffsetBias-8B compares each Zephyr reply
-  against its saved reference in both answer orders. The file records each
-  judgment and flags disagreements. This is a custom result on AlpacaEval prompts.
-  An exact instruction match check found zero overlaps with the released
-  8,504-row OffsetBias training set. Other training sources were outside that check.
-
-The original exports stay frozen. Both judge revisions are pinned and run in BF16
-on Modal. Resume a paused scoring run with the same command name and
-`--resume RUN_ID --approve-paid`. Each run keeps receipts for completed batches.
+| [src/wsp/](src/wsp/) | CLI, benchmark adapters, experiment controllers, and Modal workers |
+| [configs/](configs/) | Model and decoding settings, benchmark pins, inspection example, and WSP-10 manifest |
+| [tests/](tests/) | Local unit tests and opt-in integration tests |
+| [docs/architecture.md](docs/architecture.md) | Compute, run state, and data boundaries |
+| [docs/methodology.md](docs/methodology.md) | Benchmark definitions, experiment design, and deviations from upstream |
+| [AGENTS.md](AGENTS.md) | Repository conventions and operator approval requirements |
